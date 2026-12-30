@@ -4,7 +4,9 @@ This Linux-only experiment carries the WireGuard datagrams for **one** configure
 peer on a mutually authenticated TLS/TCP connection. The peer can be an exit
 node, but the experiment does not select or change the exit node. It changes
 the path for this pair only, not the rest of the tailnet. Both nodes need the
-patched `tailscale` and `tailscaled` binaries.
+patched `tailscale` and `tailscaled` binaries. The mode negotiation build uses
+ALPN `tailscale-direct-tcp/2`; it does not interoperate with the first fork
+prototype's `/1` direct TCP transport.
 
 ## Configure each daemon
 
@@ -55,18 +57,32 @@ ends and restart the daemons to rotate them.
 
 ## Switch and verify
 
-After both nodes are online, enable the listener first and then the dialer:
+Run `tailscale debug direct-tcp on` on the listener once to arm it, then use
+these commands on the dialer:
 
 ```sh
-tailscale debug direct-tcp on
+tailscale debug direct-tcp on      # request TCP and wait for acknowledgement
 tailscale debug direct-tcp status
+tailscale debug direct-tcp off     # request normal routing and wait for acknowledgement
 ```
 
-Run the switch locally on each node or over an independent management path.
-With the switch on, the configured peer's WireGuard sends are TCP-only. A lost
-TCP connection is retried, not routed over UDP or DERP. `blocked` means this
-activation has stopped (for example after a peer key change, logout, or policy
-change). Run `off` before `on` when the peer is authorized again.
+Arming the listener leaves its current peer routing in `normal` mode until an
+authenticated dialer requests `tcp`. Negotiating `tcp` makes the configured
+peer's WireGuard sends TCP-only on both nodes. Losing the data connection does
+not change either node's mode. The dialer retries automatically.
+
+Dialer `off` opens a fresh authenticated connection to negotiate `normal`. The
+listener restores normal routing but stays armed for the next `on`. If the
+request cannot be confirmed, the dialer keeps its previous mode and retries;
+use `status` to see `mode`, `requested_mode`, `pending`, and `connected`. A
+response can be lost after the listener applied a request; retrying the same
+request is safe. `blocked` indicates that a run stopped, e.g. because peer
+authorization changed. Retry the command once authorization is restored.
+
+Use an independent management path for recovery if direct TCP is unreachable.
+`off` on the listener disarms it and resets its local routing immediately; it
+cannot notify the dialer. Restarting a daemon also resets its local mode. If
+both ends need an emergency reset and cannot negotiate, reset both locally.
 
 Discovery and Tailscale control traffic may still use UDP or DERP; a regular
 `tailscale ping` reports a discovery path, not this data path. With real tunnel
@@ -75,6 +91,5 @@ nodes. Use an underlay capture to confirm the measured data path. The counters
 are cumulative for the daemon's lifetime and count WireGuard datagram bytes,
 not TLS or TCP overhead.
 
-Run `tailscale debug direct-tcp off` on both nodes for live rollback. A daemon
-restart also turns its switch off. With no configuration, the transport is
-not installed. This experiment is not a stable CLI or wire protocol.
+With no configuration, the transport is not installed. This experiment is not
+a stable CLI or wire protocol.

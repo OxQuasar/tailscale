@@ -35,7 +35,7 @@ import (
 var debugDirectTCPConfig = envknob.RegisterString("TS_DEBUG_DIRECT_TCP_CONFIG")
 
 const (
-	directTCPProtocol    = "tailscale-direct-tcp/1"
+	directTCPProtocol    = "tailscale-direct-tcp/2"
 	directTCPServerName  = "direct-tcp.invalid"
 	directTCPTimeout     = 5 * time.Second
 	directTCPKeepAlive   = 30 * time.Second
@@ -72,6 +72,20 @@ type directTCP struct {
 	rxFrames atomic.Uint64
 }
 
+type directTCPMode byte
+
+const (
+	directTCPNormal directTCPMode = iota
+	directTCPRequired
+)
+
+func (m directTCPMode) String() string {
+	if m == directTCPRequired {
+		return "tcp"
+	}
+	return "normal"
+}
+
 type directTCPRun struct {
 	peer    *endpoint
 	expiry  time.Time
@@ -79,11 +93,21 @@ type directTCPRun struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	session atomic.Pointer[directTCPSession]
+
+	// The selected mode survives disconnects. Only the listener's acceptance
+	// of a mode request or the dialer's receipt of its echo can change it.
+	mode      atomic.Uint32 // directTCPMode
+	request   directTCPMode // dialer only, immutable after publication
+	confirmed chan struct{} // closed by the dialer worker on the first acknowledgement
 }
 
+func (r *directTCPRun) selectedMode() directTCPMode { return directTCPMode(r.mode.Load()) }
+
 type directTCPSession struct {
-	run *directTCPRun
-	tx  chan directTCPBatch
+	run    *directTCPRun
+	cancel context.CancelFunc
+	done   chan struct{}
+	tx     chan directTCPBatch
 }
 
 type directTCPBatch struct {
@@ -178,62 +202,116 @@ func newDirectTCP(cfg directTCPConfig) (*directTCP, error) {
 
 // DirectTCPStatus is the debug-only state of the configured direct TCP peer.
 type DirectTCPStatus struct {
-	Peer      tailcfg.StableNodeID `json:"peer,omitempty"`
-	Role      string               `json:"role,omitempty"`
-	Enabled   bool                 `json:"enabled"`
-	Connected bool                 `json:"connected"`
-	Blocked   bool                 `json:"blocked"` // explicit off/on needed after peer or key invalidation
-	TxBytes   uint64               `json:"tx_bytes"`
-	TxFrames  uint64               `json:"tx_frames"`
-	RxBytes   uint64               `json:"rx_bytes"`
-	RxFrames  uint64               `json:"rx_frames"`
+	Peer          tailcfg.StableNodeID `json:"peer,omitempty"`
+	Role          string               `json:"role,omitempty"`
+	Enabled       bool                 `json:"enabled"`
+	Connected     bool                 `json:"connected"`
+	Blocked       bool                 `json:"blocked"`
+	Mode          string               `json:"mode"`
+	RequestedMode string               `json:"requested_mode,omitempty"`
+	Pending       bool                 `json:"pending"`
+	TxBytes       uint64               `json:"tx_bytes"`
+	TxFrames      uint64               `json:"tx_frames"`
+	RxBytes       uint64               `json:"rx_bytes"`
+	RxFrames      uint64               `json:"rx_frames"`
 }
 
 // DebugDirectTCPStatus returns the state and lifetime counters of direct TCP.
 func (c *Conn) DebugDirectTCPStatus() DirectTCPStatus {
 	t := c.directTCP
+	status := DirectTCPStatus{Mode: directTCPNormal.String()}
 	if t == nil {
-		return DirectTCPStatus{}
+		return status
 	}
-	status := DirectTCPStatus{Peer: t.cfg.Peer, Role: t.cfg.Role,
-		TxBytes: t.txBytes.Load(), TxFrames: t.txFrames.Load(), RxBytes: t.rxBytes.Load(), RxFrames: t.rxFrames.Load()}
+	status.Peer, status.Role = t.cfg.Peer, t.cfg.Role
+	status.TxBytes, status.TxFrames = t.txBytes.Load(), t.txFrames.Load()
+	status.RxBytes, status.RxFrames = t.rxBytes.Load(), t.rxFrames.Load()
 	if r := t.run.Load(); r != nil {
 		status.Enabled = true
 		status.Blocked = r.ctx.Err() != nil
 		status.Connected = !status.Blocked && r.session.Load() != nil
+		status.Mode = r.selectedMode().String()
+		if t.cfg.Role == "dial" {
+			status.RequestedMode = r.request.String()
+			status.Pending = !status.Blocked && !r.isConfirmed()
+		}
 	}
 	return status
 }
 
-// DebugSetDirectTCP switches the configured peer to or from TCP-only sends.
-func (c *Conn) DebugSetDirectTCP(on bool) error {
+// DebugSetDirectTCP arms or disarms the listener, or requests a mode from
+// the dialer. A dialer request remains pending if waiting for its reply times out.
+func (c *Conn) DebugSetDirectTCP(ctx context.Context, on bool) error {
+	r, err := c.requestDirectTCPMode(on)
+	if err != nil || r == nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*directTCPTimeout)
+	defer cancel()
+	select {
+	case <-r.confirmed:
+	case <-r.done:
+	case <-ctx.Done():
+	}
+	select {
+	case <-r.done:
+		// A successful worker closes confirmed before it exits.
+		if !r.isConfirmed() {
+			return fmt.Errorf("direct TCP mode %s not confirmed: request stopped", r.request)
+		}
+	default:
+	}
+	if r.isConfirmed() {
+		return nil
+	}
+	return fmt.Errorf("direct TCP mode %s not confirmed; check status for the pending request", r.request)
+}
+
+func (r *directTCPRun) isConfirmed() bool {
+	select {
+	case <-r.confirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Conn) requestDirectTCPMode(on bool) (*directTCPRun, error) {
 	t := c.directTCP
 	if t == nil {
 		if !on {
-			return nil
+			return nil, nil
 		}
-		return errors.New("direct TCP is not configured (set TS_DEBUG_DIRECT_TCP_CONFIG before daemon start)")
+		return nil, errors.New("direct TCP is not configured (set TS_DEBUG_DIRECT_TCP_CONFIG before daemon start)")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !on {
-		if r := t.run.Load(); r != nil {
-			r.stop()
+	old := t.run.Load()
+	listener := t.cfg.Role == "listen"
+	request := directTCPNormal
+	if !listener && on {
+		request = directTCPRequired
+	}
+	if listener && !on {
+		if old != nil {
+			old.stop()
 			t.run.Store(nil)
 		}
-		return nil
+		return nil, nil
 	}
-	if r := t.run.Load(); r != nil {
-		if r.ctx.Err() != nil {
-			return errors.New("direct TCP authorization changed; turn it off before re-enabling")
+	if old != nil && old.ctx.Err() == nil {
+		if listener {
+			return nil, nil
 		}
-		return nil
+		if old.request == request {
+			return old, nil
+		}
 	}
 	if c.closed || c.privateKey.IsZero() || !c.self.Valid() || c.usingCachedNetmap.Load() {
-		return errors.New("direct TCP requires an active node with a live network map")
+		return nil, errors.New("direct TCP requires an active node with a live network map")
 	}
 	if !c.directTCPPolicyAllowsLocked() {
-		return errors.New("direct TCP is not allowed by the node's HTTPS/DERP-only policy")
+		return nil, errors.New("direct TCP is not allowed by the node's HTTPS/DERP-only policy")
 	}
 	var node tailcfg.NodeView
 	for _, n := range c.peersByID {
@@ -243,11 +321,11 @@ func (c *Conn) DebugSetDirectTCP(on bool) error {
 		}
 	}
 	if !directTCPPeerValid(node) {
-		return errors.New("configured direct TCP peer is unavailable or expired")
+		return nil, errors.New("configured direct TCP peer is unavailable or expired")
 	}
 	ep, ok := c.peerMap.endpointForNodeKey(node.Key())
 	if !ok || ep.nodeID != node.ID() {
-		return errors.New("configured direct TCP peer has no active endpoint")
+		return nil, errors.New("configured direct TCP peer has no active endpoint")
 	}
 
 	var ctx context.Context
@@ -259,26 +337,39 @@ func (c *Conn) DebugSetDirectTCP(on bool) error {
 	}
 	var ln net.Listener
 	var dial netns.Dialer
-	if t.cfg.Role == "listen" {
+	if listener {
+		if old != nil {
+			old.stop() // release the old listener before binding its address
+		}
 		lc := netns.Listener(c.logf, c.netMon)
 		lc.KeepAlive = directTCPKeepAlive
 		var err error
 		ln, err = lc.Listen(ctx, "tcp", t.cfg.Address.String())
 		if err != nil {
 			cancel()
-			return fmt.Errorf("direct TCP listen: %w", err)
+			return nil, fmt.Errorf("direct TCP listen: %w", err)
 		}
 	} else {
 		dial = netns.FromDialer(c.logf, c.netMon, &net.Dialer{KeepAlive: directTCPKeepAlive, Timeout: directTCPTimeout})
 		if netns.IsSOCKSDialer(dial) {
 			cancel()
-			return errors.New("direct TCP does not support a SOCKS underlay")
+			return nil, errors.New("direct TCP does not support a SOCKS underlay")
 		}
 	}
-	r := &directTCPRun{peer: ep, expiry: node.KeyExpiry(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	r := &directTCPRun{peer: ep, expiry: node.KeyExpiry(), ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		request: request, confirmed: make(chan struct{})}
+	if old != nil && !listener {
+		// Replacing a dialer request opens a fresh TLS connection. Never
+		// select normal routing just because the old connection closed.
+		old.stop()
+		r.mode.Store(old.mode.Load())
+	}
 	t.run.Store(r)
 	go t.runConnections(r, ln, dial, c.dlogf)
-	return nil
+	if listener {
+		return nil, nil
+	}
+	return r, nil
 }
 
 func directTCPPeerValid(n tailcfg.NodeView) bool {
@@ -323,6 +414,7 @@ func (t *directTCP) runConnections(r *directTCPRun, ln net.Listener, dial netns.
 	if ln != nil {
 		defer ln.Close()
 		defer context.AfterFunc(r.ctx, func() { ln.Close() })()
+		defer r.stopSession()
 		for r.ctx.Err() == nil {
 			raw, err := ln.Accept()
 			if err != nil {
@@ -344,6 +436,9 @@ func (t *directTCP) runConnections(r *directTCPRun, ln net.Listener, dial netns.
 				logf("magicsock: direct TCP dial: %v", err)
 			}
 		} else if t.serve(r, raw, false, logf) {
+			if r.request == directTCPNormal {
+				return
+			}
 			backoff = time.Second
 		}
 		timer := time.NewTimer(backoff)
@@ -358,7 +453,12 @@ func (t *directTCP) runConnections(r *directTCPRun, ln net.Listener, dial netns.
 }
 
 func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(string, ...any)) bool {
-	defer raw.Close()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			raw.Close()
+		}
+	}()
 	defer context.AfterFunc(r.ctx, func() { raw.Close() })()
 	var secure *tls.Conn
 	if server {
@@ -375,27 +475,70 @@ func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(
 		}
 		return false
 	}
+	mode, err := r.negotiateMode(secure, server)
+	if err != nil {
+		if r.ctx.Err() == nil {
+			logf("magicsock: direct TCP mode negotiation: %v", err)
+		}
+		return false
+	}
+	if mode == directTCPNormal {
+		if !server {
+			t.run.CompareAndSwap(r, nil)
+			close(r.confirmed)
+		}
+		return true // control-only connection; don't start WireGuard I/O
+	}
+
+	// The listener must keep accepting authenticated mode commands even if
+	// the old data socket is half-open. Only the dialer waits for data I/O.
+	s := t.startSession(r, raw, secure)
+	handedOff = true
+	if !server {
+		if !r.isConfirmed() {
+			close(r.confirmed)
+		}
+		<-s.done
+	}
+	return true
+}
+
+func (r *directTCPRun) stopSession() {
+	if s := r.session.Load(); s != nil {
+		s.cancel()
+		<-s.done
+	}
+}
+
+func (t *directTCP) startSession(r *directTCPRun, raw net.Conn, secure *tls.Conn) *directTCPSession {
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &directTCPSession{run: r, tx: make(chan directTCPBatch, directTCPQueue)}
+	s := &directTCPSession{run: r, cancel: cancel, done: make(chan struct{}), tx: make(chan directTCPBatch, directTCPQueue)}
 	r.session.Store(s)
+	go t.transfer(ctx, s, raw, secure)
+	return s
+}
+
+func (t *directTCP) transfer(ctx context.Context, s *directTCPSession, raw net.Conn, secure *tls.Conn) {
+	defer close(s.done)
+	stopClosing := context.AfterFunc(ctx, func() { raw.Close() })
+	defer stopClosing()
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		defer raw.Close() // unblock the reader when inside Read
-		defer cancel()    // also unblock it when waiting for receive queue space
+		defer s.cancel() // unblock the reader on write failure
 		t.write(ctx, secure, s.tx)
 	}()
 	defer func() {
-		r.session.Store(nil)
-		cancel()
+		s.cancel()
 		raw.Close() // unblock the writer before waiting
 		<-writerDone
+		s.run.session.CompareAndSwap(s, nil)
 	}()
 
 	for ctx.Err() == nil {
 		pkt, err := readDirectTCPFrame(secure)
 		if err != nil {
-			return true
+			return
 		}
 		if rx := t.rx.Load(); rx != nil {
 			select {
@@ -405,7 +548,54 @@ func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(
 			}
 		}
 	}
-	return true
+}
+
+// After mutual TLS, the dialer sends one mode byte and the listener echoes
+// that byte after accepting the mode. NORMAL is a control-only connection;
+// TCP is followed by framed WireGuard datagrams. Repeating either request is
+// safe if the acknowledgement was lost. Disconnects don't change the mode.
+func (r *directTCPRun) negotiateMode(c net.Conn, listener bool) (directTCPMode, error) {
+	if err := c.SetDeadline(time.Now().Add(directTCPTimeout)); err != nil {
+		return directTCPNormal, err
+	}
+	defer c.SetDeadline(time.Time{})
+	if !listener {
+		if err := writeDirectTCPMode(c, r.request); err != nil {
+			return directTCPNormal, err
+		}
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(c, b[:]); err != nil {
+		return directTCPNormal, err
+	}
+	mode := directTCPMode(b[0])
+	if mode != directTCPNormal && mode != directTCPRequired {
+		return directTCPNormal, fmt.Errorf("unexpected direct TCP mode byte %d", mode)
+	}
+	if !listener && mode != r.request {
+		return directTCPNormal, fmt.Errorf("direct TCP acknowledged %s, requested %s", mode, r.request)
+	}
+	if listener {
+		r.stopSession() // only a valid, authenticated request can replace the data session
+	}
+	if err := r.ctx.Err(); err != nil {
+		return directTCPNormal, err
+	}
+	r.mode.Store(uint32(mode))
+	if listener {
+		if err := writeDirectTCPMode(c, mode); err != nil {
+			return directTCPNormal, err
+		}
+	}
+	return mode, nil
+}
+
+func writeDirectTCPMode(w io.Writer, mode directTCPMode) error {
+	n, err := w.Write([]byte{byte(mode)})
+	if err == nil && n != 1 {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func readDirectTCPFrame(r io.Reader) ([]byte, error) {
@@ -442,7 +632,7 @@ func (t *directTCP) write(ctx context.Context, c net.Conn, tx <-chan directTCPBa
 
 func (c *Conn) directTCPRunForPeer(ep *endpoint) *directTCPRun {
 	if t := c.directTCP; t != nil && ep != nil {
-		if r := t.run.Load(); r != nil && r.peer.nodeID == ep.nodeID {
+		if r := t.run.Load(); r != nil && r.peer.nodeID == ep.nodeID && r.selectedMode() == directTCPRequired {
 			return r
 		}
 	}

@@ -224,7 +224,7 @@ func (h *Handler) serveDebug(w http.ResponseWriter, r *http.Request) {
 		}
 		h.b.DebugForcePreferDERP(n)
 	case "direct-tcp-on", "direct-tcp-off":
-		err = h.b.MagicConn().DebugSetDirectTCP(action == "direct-tcp-on")
+		err = h.b.MagicConn().DebugSetDirectTCP(r.Context(), action == "direct-tcp-on")
 	case "direct-tcp-status":
 		w.Header().Set("Content-Type", "application/json")
 		err = json.NewEncoder(w).Encode(h.b.MagicConn().DebugDirectTCPStatus())

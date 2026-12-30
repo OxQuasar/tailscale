@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -169,6 +170,101 @@ func TestDirectTCPTLS(t *testing.T) {
 	}
 }
 
+func TestDirectTCPModeUnacknowledged(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{name: "lost reply"},
+		{name: "wrong mode", reply: []byte{byte(directTCPRequired)}},
+		{name: "unknown mode", reply: []byte{255}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			done := make(chan error, 1)
+			go func() {
+				defer server.Close()
+				var b [1]byte
+				_, err := io.ReadFull(server, b[:])
+				if err == nil && b[0] != byte(directTCPNormal) {
+					err = fmt.Errorf("got mode request %d, want normal", b[0])
+				}
+				if err == nil && len(tc.reply) != 0 {
+					_, err = server.Write(tc.reply)
+				}
+				done <- err
+			}()
+			r := &directTCPRun{ctx: t.Context(), request: directTCPNormal}
+			r.mode.Store(uint32(directTCPRequired))
+			if _, err := r.negotiateMode(client, false); err == nil {
+				t.Fatal("accepted unacknowledged normal mode")
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if got := r.selectedMode(); got != directTCPRequired {
+				t.Fatalf("unacknowledged request changed selected mode to %v", got)
+			}
+		})
+	}
+}
+
+func TestDirectTCPModeReplacesOpenSocket(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialCfg, listenCfg := directTCPTestConfigs(t, ln.Addr().(*net.TCPAddr).AddrPort())
+	dial, err := newDirectTCP(dialCfg)
+	if err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+	listener, err := newDirectTCP(listenCfg)
+	if err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	r := &directTCPRun{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	go listener.runConnections(r, ln, nil, t.Logf)
+	t.Cleanup(r.stop)
+	dialMode := func(mode directTCPMode) net.Conn {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		c, err := (&tls.Dialer{Config: dial.tls}).DialContext(ctx, "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		req := &directTCPRun{ctx: ctx, request: mode}
+		// Bound the test more tightly than the protocol deadline so the
+		// prior blocking accept/read architecture fails promptly.
+		stop := context.AfterFunc(ctx, func() { c.Close() })
+		defer stop()
+		if _, err := req.negotiateMode(c, false); err != nil {
+			t.Fatalf("could not negotiate %s: %v", mode, err)
+		}
+		return c
+	}
+	old := dialMode(directTCPRequired)
+	waitDirectTCP(t, func() bool { return r.session.Load() != nil })
+	// Intentionally keep old open without sending data or a FIN. A fresh
+	// control connection must not wait for the old socket's read/keepalive.
+	dialMode(directTCPNormal)
+	if r.selectedMode() != directTCPNormal || r.session.Load() != nil {
+		t.Fatal("normal mode did not replace the existing TCP session")
+	}
+	if err := old.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("superseded data connection didn't close: %v", err)
+	}
+}
+
 func TestDirectTCPWireGuard(t *testing.T) {
 	// No DERP on any stack, and no UDP endpoints advertised between a and b.
 	// The third stack still communicates over normal UDP.
@@ -219,10 +315,13 @@ func TestDirectTCPWireGuard(t *testing.T) {
 	if st := a.conn.DebugDirectTCPStatus(); st.Enabled || st.Connected || st.Peer != "n2" {
 		t.Fatalf("direct TCP startup status = %+v", st)
 	}
-	if err := b.conn.DebugSetDirectTCP(true); err != nil {
+	if err := b.conn.DebugSetDirectTCP(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.conn.DebugSetDirectTCP(true); err != nil {
+	if st := b.conn.DebugDirectTCPStatus(); !st.Enabled || st.Connected || st.Mode != "normal" {
+		t.Fatalf("listener should be armed with normal routing: %+v", st)
+	}
+	if err := a.conn.DebugSetDirectTCP(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
 	waitDirectTCP(t, func() bool { return a.conn.DebugDirectTCPStatus().Connected && b.conn.DebugDirectTCPStatus().Connected })
@@ -238,17 +337,62 @@ func TestDirectTCPWireGuard(t *testing.T) {
 	trustDirectTCPTestUDP(t, other, a)
 	passDirectTCPPing(t, a, other)
 
-	if err := b.conn.DebugSetDirectTCP(false); err != nil {
+	// Interrupt the data socket without issuing a mode change at either end.
+	br := b.conn.directTCP.run.Load()
+	br.session.Load().cancel()
+	waitDirectTCP(t, func() bool {
+		return !a.conn.DebugDirectTCPStatus().Connected && !b.conn.DebugDirectTCPStatus().Connected
+	})
+	for _, s := range []*magicStack{a, b} {
+		r := s.conn.directTCP.run.Load()
+		if s.conn.directTCPRunForPeer(r.peer) != r {
+			t.Fatal("lost TCP-only selection on disconnect")
+		}
+	}
+	waitDirectTCP(t, func() bool { return a.conn.DebugDirectTCPStatus().Connected && b.conn.DebugDirectTCPStatus().Connected })
+	passDirectTCPPing(t, a, b)
+
+	// One command from the dialer restores UDP for both peers. The listener
+	// stays armed, including when it currently only accepts mode requests.
+	if err := a.conn.DebugSetDirectTCP(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if st := b.conn.DebugDirectTCPStatus(); !st.Enabled || st.Connected || st.Mode != "normal" || b.conn.directTCP.run.Load() != br {
+		t.Fatalf("listener should remain armed after acknowledged off: %+v", st)
+	}
+	trustDirectTCPTestUDP(t, a, b)
+	trustDirectTCPTestUDP(t, b, a)
+	passDirectTCPPing(t, a, b)
+	passDirectTCPPing(t, b, a)
+	if err := a.conn.DebugSetDirectTCP(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+
+	// With the listener unreachable, off must report that NORMAL wasn't
+	// confirmed and keep the previous mode until the pending request succeeds.
+	if err := b.conn.DebugSetDirectTCP(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	waitDirectTCP(t, func() bool { return !a.conn.DebugDirectTCPStatus().Connected })
-	r := a.conn.directTCP.run.Load()
-	checkDirectTCPNoFallback(t, a.conn, r.peer)
-	if err := b.conn.DebugSetDirectTCP(true); err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	err = a.conn.DebugSetDirectTCP(ctx, false)
+	cancel()
+	if err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("off with no reachable listener: %v", err)
+	}
+	if st := a.conn.DebugDirectTCPStatus(); st.Mode != "tcp" || st.RequestedMode != "normal" || !st.Pending || st.Connected {
+		t.Fatalf("unacknowledged off status: %+v", st)
+	}
+	checkDirectTCPNoFallback(t, a.conn, a.conn.directTCP.run.Load().peer)
+	if err := b.conn.DebugSetDirectTCP(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
-	// The still-enabled dialer should reconnect without operator action.
-	waitDirectTCP(t, func() bool { return a.conn.DebugDirectTCPStatus().Connected && b.conn.DebugDirectTCPStatus().Connected })
+	waitDirectTCP(t, func() bool {
+		return !a.conn.DebugDirectTCPStatus().Enabled && b.conn.DebugDirectTCPStatus().Mode == "normal"
+	})
+	if err := a.conn.DebugSetDirectTCP(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
 	passDirectTCPPing(t, a, b)
 	// Closing and reopening the WireGuard bind must unblock its receive
 	// goroutine without tearing down the authenticated TCP connection.
@@ -266,14 +410,11 @@ func TestDirectTCPWireGuard(t *testing.T) {
 	if st := a.conn.DebugDirectTCPStatus(); st.Connected || !st.Enabled || !st.Blocked {
 		t.Fatalf("direct TCP cached map status = %+v", st)
 	}
-	if err := a.conn.DebugSetDirectTCP(false); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.conn.DebugSetDirectTCP(true); err == nil {
+	if err := a.conn.DebugSetDirectTCP(t.Context(), true); err == nil {
 		t.Fatal("enabled direct TCP with a cached network map")
 	}
 	a.conn.SetNetworkMap(self, peers)
-	if err := a.conn.DebugSetDirectTCP(true); err != nil {
+	if err := a.conn.DebugSetDirectTCP(t.Context(), true); err != nil {
 		t.Fatal(err)
 	}
 	waitDirectTCP(t, func() bool { return a.conn.DebugDirectTCPStatus().Connected && b.conn.DebugDirectTCPStatus().Connected })
@@ -284,11 +425,8 @@ func TestDirectTCPWireGuard(t *testing.T) {
 	if st := a.conn.DebugDirectTCPStatus(); st.Connected || !st.Enabled || !st.Blocked {
 		t.Fatalf("direct TCP logout status = %+v", st)
 	}
-	if err := a.conn.DebugSetDirectTCP(false); err != nil {
-		t.Fatal(err)
-	}
-	if st := a.conn.DebugDirectTCPStatus(); st.Enabled || st.Connected || st.Blocked {
-		t.Fatalf("direct TCP off status = %+v", st)
+	if err := a.conn.DebugSetDirectTCP(t.Context(), false); err == nil {
+		t.Fatal("confirmed off without a valid peer authorization")
 	}
 }
 
@@ -346,21 +484,7 @@ func checkDirectTCPNoFallback(t *testing.T, c *Conn, ep *endpoint) {
 	if _, _, err := sink.ReadFromUDP(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("reachable UDP alternative received a packet or failed: %v", err)
 	}
-	if err := c.DebugSetDirectTCP(false); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Send([][]byte{b}, ep, offset); err != nil {
-		t.Fatalf("UDP send after switching TCP off: %v", err)
-	}
-	if err := sink.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if n, _, err := sink.ReadFromUDP(buf); err != nil || !bytes.Equal(buf[:n], payload) {
-		t.Fatalf("UDP after switching TCP off: length %d, error %v", n, err)
-	}
-	if err := c.DebugSetDirectTCP(true); err != nil {
-		t.Fatal(err)
-	}
+
 }
 
 func waitDirectTCP(t *testing.T, ok func() bool) {
