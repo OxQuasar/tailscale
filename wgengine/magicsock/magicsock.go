@@ -217,6 +217,9 @@ type Conn struct {
 	// It must have buffer size > 0; see issue 3736.
 	derpRecvCh chan derpReadResult
 
+	// directTCP is the optional experimental underlay, nil unless configured.
+	directTCP *directTCP
+
 	// bind is the wireguard-go conn.Bind for Conn.
 	bind *connBind
 
@@ -669,7 +672,12 @@ func NewConn(opts Options) (*Conn, error) {
 		return nil, errors.New("magicsock.Options.EventBus must be non-nil")
 	}
 
+	directTCP, err := loadDirectTCP()
+	if err != nil {
+		return nil, fmt.Errorf("magicsock: direct TCP config: %w", err)
+	}
 	c := newConn(opts.logf())
+	c.directTCP = directTCP
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1600,6 +1608,10 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 		// A [*lazyEndpoint] may end up on this TX codepath when wireguard-go is
 		// deemed "under handshake load" and ends up transmitting a cookie reply
 		// using the received [conn.Endpoint] in [device.SendHandshakeCookie].
+		// Suppress that UDP reply for an address associated with our TCP peer.
+		if c.directTCPRunForPeer(ep.maybeEP) != nil {
+			return errDirectTCPDisconnected
+		}
 		if !hasUDPTransport {
 			return errNoUDP
 		}
@@ -2953,6 +2965,7 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 	if newKey.Equal(oldKey) {
 		return nil
 	}
+	c.directTCP.stop()
 	c.privateKey = newKey
 	c.havePrivateKey.Store(!newKey.IsZero())
 
@@ -3225,7 +3238,7 @@ func (c *Conn) SetNetworkMapCached(self tailcfg.NodeView, peers []tailcfg.NodeVi
 
 // setNetworkMapInternal is the shared implementation of SetNetworkMap and SetNetworkMapCached.
 func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.NodeView, isCached bool) {
-	peersChanged, selfWasValid := c.updateNodes(self, peers)
+	peersChanged, selfWasValid := c.updateNodes(self, peers, isCached)
 
 	relayClientEnabled := self.Valid() &&
 		!self.HasCap(nodecap.DisableRelayClient) &&
@@ -3245,7 +3258,6 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 	filt := c.filt
 	selfView := c.self
 	peersSnap := c.peerSnapshotLocked()
-	c.usingCachedNetmap.Store(isCached)
 	if !self.Valid() {
 		c.initializedAt = mono.Now() // the netmap is being reset
 	}
@@ -3291,12 +3303,14 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 // updateNodes updates [Conn] to reflect the given self node and peers.
 // It reports whether the peer set (membership or any field) changed,
 // and whether the previous self node was valid.
-func (c *Conn) updateNodes(self tailcfg.NodeView, peers []tailcfg.NodeView) (peersChanged, wasValid bool) {
+func (c *Conn) updateNodes(self tailcfg.NodeView, peers []tailcfg.NodeView, isCached bool) (peersChanged, wasValid bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return false, false
 	}
+	c.usingCachedNetmap.Store(isCached)
+	defer c.checkDirectTCPPeerLocked()
 
 	metricNumPeers.Set(int64(len(peers)))
 	selfWasValid := c.self.Valid()
@@ -3543,6 +3557,7 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 		go c.ReSTUN("non-zero-peers")
 	}
 	c.upsertPeerLocked(n, flags, debugRingBufferSize(len(c.peersByID)))
+	c.checkDirectTCPPeerLocked()
 
 	var relayUpsert candidatePeerRelay
 	relayQualifies := false
@@ -3595,6 +3610,7 @@ func (c *Conn) removePeerLocked(nid tailcfg.NodeID) (prev tailcfg.NodeView, ok b
 		return prev, false
 	}
 	delete(c.peersByID, nid)
+	c.checkDirectTCPPeerLocked()
 	delete(c.derpRoute, prev.Key())
 	delete(c.peerLastDerp, prev.Key())
 	if ep, ok := c.peerMap.endpointForNodeID(nid); ok {
@@ -3732,6 +3748,9 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error) 
 		fns = append(fns, c.mkReceiveFunc(cfg))
 	}
 	fns = append(fns, c.mkReceiveDERPFunc())
+	if t := c.directTCP; t != nil {
+		fns = append(fns, t.openReceiver())
+	}
 	return fns, c.LocalPort(), nil
 }
 
@@ -3785,7 +3804,11 @@ func (c *connBind) ReceiveNames() []string {
 	for _, cfg := range c.udpReceiveConfigs() {
 		names = append(names, c.receiveName(cfg.family, cfg.socket))
 	}
-	return append(names, receiveDERPName)
+	names = append(names, receiveDERPName)
+	if c.directTCP != nil {
+		names = append(names, receiveDirectTCPName)
+	}
+	return names
 }
 
 // receiveName returns the name of the ReceiveFunc reading from socket sock of
@@ -3816,6 +3839,9 @@ func (c *connBind) Close() error {
 	}
 	c.closed = true
 	// Unblock all outstanding receives.
+	if t := c.directTCP; t != nil {
+		t.closeReceiver()
+	}
 	c.pconn4.Close()
 	c.pconn6.Close()
 	if c.closeDisco4 != nil {
@@ -3869,6 +3895,7 @@ func (c *Conn) Close() error {
 
 	c.closed = true
 	c.connCtxCancel()
+	c.directTCP.stop()
 	c.closeAllDerpLocked("conn-close")
 	c.pconn6.Close()
 	c.pconn4.Close()

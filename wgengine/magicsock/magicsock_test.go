@@ -228,8 +228,10 @@ func newMagicStackWithKey(t testing.TB, logf logger.Logf, ln nettype.PacketListe
 	dev := wgcfg.NewDevice(tsTun, conn.Bind(), wgLogger.DeviceLogger)
 	dev.Up()
 
-	// Wait for magicsock to connect up to DERP.
-	conn.WaitReady(t)
+	if derpMap != nil {
+		// Wait for magicsock to connect up to DERP.
+		conn.WaitReady(t)
+	}
 
 	// Wait for first endpoint update to be available
 	deadline := time.Now().Add(2 * time.Second)

@@ -235,6 +235,12 @@ func debugCmd() *ffcli.Command {
 				ShortHelp:  "Prefer the given region ID if reachable (until restart, or 0 to clear)",
 			},
 			{
+				Name:       "direct-tcp",
+				ShortUsage: "tailscale debug direct-tcp on|off|status",
+				Exec:       debugDirectTCP,
+				ShortHelp:  "Switch the configured experimental direct TCP peer (Linux)",
+			},
+			{
 				Name:       "force-netmap-update",
 				ShortUsage: "tailscale debug force-netmap-update",
 				Exec:       localAPIAction("force-netmap-update"),
@@ -761,6 +767,26 @@ func forcePreferDERP(ctx context.Context, args []string) error {
 		return fmt.Errorf("failed to force preferred DERP: %w", err)
 	}
 	return nil
+}
+
+func debugDirectTCP(ctx context.Context, args []string) error {
+	if len(args) != 1 {
+		return errors.New("expected one of: on, off, status")
+	}
+	switch args[0] {
+	case "on", "off":
+		return localClient.DebugAction(ctx, "direct-tcp-"+args[0])
+	case "status":
+		status, err := localClient.DebugResultJSON(ctx, "direct-tcp-status")
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(status)
+	default:
+		return errors.New("expected one of: on, off, status")
+	}
 }
 
 func localAPIAction(action string) func(context.Context, []string) error {

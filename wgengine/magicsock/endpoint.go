@@ -1118,6 +1118,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 
 	now := mono.Now()
+	tcp := de.c.directTCPRunForPeer(de)
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
 
 	if !hasUDPTransport {
@@ -1136,6 +1137,9 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	de.lastSendAny = now
 	de.mu.Unlock()
 
+	if tcp != nil {
+		return tcp.send(de, buffs, offset)
+	}
 	if !udpAddr.ap.IsValid() && !derpAddr.IsValid() {
 		// Make a last ditch effort to see if we have a DERP route for them. If
 		// they contacted us over DERP and we don't know their UDP endpoints or

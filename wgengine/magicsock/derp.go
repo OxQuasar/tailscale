@@ -801,6 +801,13 @@ func (c *Conn) SendDERPPacketTo(dstKey key.NodePublic, regionID tailcfg.DERPRegi
 // no STUN checks are performend, etc.
 func (c *Conn) SetOnlyTCP443(v bool) {
 	c.onlyTCP443.Store(v)
+	if t := c.directTCP; v && t != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.onlyTCP443.Load() {
+			t.stop()
+		}
+	}
 }
 
 // SetDERPMap controls which (if any) DERP servers are used.

@@ -81,6 +81,19 @@ func TestServeDevSetStateStore(t *testing.T) {
 	}
 }
 
+func TestServeDebugDirectTCPAccess(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"on", "off", "status"} {
+		h := &Handler{PermitRead: true}
+		req := httptest.NewRequest(http.MethodPost, "/localapi/v0/debug?action=direct-tcp-"+action, nil)
+		w := httptest.NewRecorder()
+		h.serveDebug(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("read-only direct TCP %s returned %d, want %d", action, w.Code, http.StatusForbidden)
+		}
+	}
+}
+
 func TestServeDebugLogGate(t *testing.T) {
 	t.Parallel()
 
