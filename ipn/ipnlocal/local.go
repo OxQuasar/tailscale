@@ -5562,6 +5562,17 @@ func (b *LocalBackend) checkPrefsLocked(p *ipn.Prefs) error {
 	if err := b.checkExitNodePrefsLocked(p); err != nil {
 		errs = append(errs, err)
 	}
+	if p.ExitNodeTransport != "" && p.ExitNodeTransport != "tcp" && p.ExitNodeTransport != "auto" {
+		errs = append(errs, errors.New("exit node transport must be auto or tcp"))
+	}
+	if p.ExitNodeTransport == "tcp" && p.AcceptExitNodeTCPFrom != "" {
+		errs = append(errs, errors.New("TCP rendezvous supports one role per node"))
+	}
+	if p.ExitNodeTransport == "tcp" || p.AcceptExitNodeTCPFrom != "" {
+		if c, ok := b.sys.MagicSock.GetOK(); !ok || !c.TCPRendezvousAvailable() {
+			errs = append(errs, errors.New("TCP rendezvous requires a Linux debug build without fixed-address direct TCP configuration"))
+		}
+	}
 	if err := b.checkFunnelEnabledLocked(p); err != nil {
 		errs = append(errs, err)
 	}
@@ -6688,6 +6699,15 @@ func (b *LocalBackend) authReconfigLocked() {
 	prefs := b.pm.CurrentPrefs()
 	if c, ok := b.sys.MagicSock.GetOK(); ok {
 		c.SetViaExitSelected(prefs.ExitNodeID())
+		var accept tailcfg.StableNodeID
+		if prefs.WantRunning() && prefs.AdvertisesExitNode() && !prefs.ShieldsUp() && !b.blocked && !b.shutdownCalled {
+			accept = prefs.AcceptExitNodeTCPFrom()
+		}
+		var selected tailcfg.StableNodeID
+		if prefs.WantRunning() && !b.blocked && !b.shutdownCalled {
+			selected = prefs.ExitNodeID()
+		}
+		c.SetTCPRendezvous(selected, prefs.ExitNodeTransport(), accept)
 	}
 	if b.shutdownCalled {
 		b.logf("[v1] authReconfig: skipping because in shutdown")
@@ -9143,6 +9163,9 @@ func (b *LocalBackend) resetForProfileChangeLocked() error {
 		oldNode.shutdown(errNodeContextChanged)
 	}
 	defer newNode.ready()
+	if c, ok := b.sys.MagicSock.GetOK(); ok {
+		c.ResetTCPRendezvous()
+	}
 	b.setNetMapLocked(nil) // Reset netmap.
 
 	// Use oldPeerKeys to explicitly remove the old tailnet's peers from the

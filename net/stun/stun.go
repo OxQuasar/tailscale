@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"io"
 	"net"
 	"net/netip"
 )
@@ -78,6 +79,28 @@ func appendU16(b []byte, v uint16) []byte {
 
 func appendU32(b []byte, v uint32) []byte {
 	return append(b, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+}
+
+// ReadStreamPacket reads one STUN message from a stream. The caller supplies
+// the maximum size by choosing the length of buf. buf must hold a STUN header.
+func ReadStreamPacket(r io.Reader, buf []byte) ([]byte, error) {
+	if len(buf) < headerLen {
+		return nil, io.ErrShortBuffer
+	}
+	if _, err := io.ReadFull(r, buf[:headerLen]); err != nil {
+		return nil, err
+	}
+	if !Is(buf[:headerLen]) {
+		return nil, ErrNotSTUN
+	}
+	n := headerLen + int(binary.BigEndian.Uint16(buf[2:4]))
+	if n > len(buf) {
+		return nil, io.ErrShortBuffer
+	}
+	if _, err := io.ReadFull(r, buf[headerLen:n]); err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 // ParseBindingRequest parses a STUN binding request.

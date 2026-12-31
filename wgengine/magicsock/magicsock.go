@@ -217,7 +217,8 @@ type Conn struct {
 	// It must have buffer size > 0; see issue 3736.
 	derpRecvCh chan derpReadResult
 
-	// directTCP is the optional experimental underlay, nil unless configured.
+	// directTCP is the optional experimental underlay. Linux builds with
+	// rendezvous support open its receiver even before prefs are set.
 	directTCP *directTCP
 	viaExit   *viaExit // optional single-pair Peer Relay circuit
 
@@ -688,6 +689,9 @@ func NewConn(opts Options) (*Conn, error) {
 	if viaExit != nil && directTCP != nil && viaExit.cfg.Role != viaExitTarget {
 		directTCP.via = viaExit
 		directTCP.tls.NextProtos = []string{directTCPRelayProtocol, directTCPProtocol}
+	}
+	if directTCP == nil && viaExit == nil {
+		directTCP = newTCPRendezvousTransport()
 	}
 	c := newConn(opts.logf())
 	c.directTCP = directTCP
@@ -2572,6 +2576,10 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			// src.
 			c.relayManager.handleRxDiscoMsg(c, dm, key.NodePublic{}, di.discoKey, src)
 		}
+	case *disco.TCPRendezvous:
+		if isDERP && !derpNodeSrc.IsZero() {
+			c.receiveTCPRendezvousLocked(dm, derpNodeSrc, sender)
+		}
 	case *disco.CallMeMaybe, *disco.CallMeMaybeVia:
 		if !buildfeatures.HasNATTraversal {
 			// Peers sending us call-me-maybe messages are trying to
@@ -3061,6 +3069,9 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 		c.peerMap.forEachEndpoint(func(ep *endpoint) {
 			ep.stopAndReset()
 		})
+	}
+	if c.TCPRendezvousAvailable() {
+		c.reconcileTCPRendezvousLocked()
 	}
 
 	return nil
@@ -4404,6 +4415,9 @@ func (c *Conn) UpdateNetmapDelta(muts []netmap.NodeMutation) {
 	// As of 2026-06-11 we will only get deltas from the control plane, so upon
 	// receiving one we should infer we have switched out of the cached state.
 	c.usingCachedNetmap.Store(false)
+	if c.TCPRendezvousAvailable() {
+		c.reconcileTCPRendezvousLocked()
+	}
 }
 
 // UpdateStatus implements the interface needed by ipnstate.StatusBuilder.

@@ -160,6 +160,19 @@ func TestPrefValue(t *testing.T) {
 			want:  "",
 		},
 
+		{
+			name:  "exit-node-transport/unset",
+			flag:  "exit-node-transport",
+			prefs: &ipn.Prefs{},
+			want:  "",
+		},
+		{
+			name:  "exit-node-transport/explicit-auto",
+			flag:  "exit-node-transport",
+			prefs: &ipn.Prefs{ExitNodeTransport: "auto"},
+			want:  "auto",
+		},
+
 		// advertise-routes filters out exit routes, comma-joins.
 		{
 			name: "advertise-routes/multiple",

@@ -61,6 +61,7 @@ var (
 	addr            = flag.String("a", ":443", "server HTTP/HTTPS listen address, in form \":port\", \"ip:port\", or for IPv6 \"[ip]:port\". If the IP is omitted, it defaults to all interfaces. Serves HTTPS if the port is 443 and/or -certmode is manual, otherwise HTTP.")
 	httpPort        = flag.Int("http-port", 80, "The port on which to serve HTTP. Set to -1 to disable. The listener is bound to the same IP (if any) as specified in the -a flag.")
 	stunPort        = flag.Int("stun-port", 3478, "The UDP port on which to serve STUN. The listener is bound to the same IP (if any) as specified in the -a flag.")
+	tcpSTUNPort     = flag.Uint("tcp-stun-port", 0, "Optional IPv4 TCP STUN reflector port for direct TCP rendezvous.")
 	configPath      = flag.String("c", "", "config file path")
 	certMode        = flag.String("certmode", "letsencrypt", "mode for getting a cert. possible options: manual, letsencrypt, gcp")
 	certDir         = flag.String("certdir", tsweb.DefaultCertDir("derper-certs"), "directory to store ACME (e.g. LetsEncrypt) certs, if addr's port is :443")
@@ -233,6 +234,20 @@ func main() {
 	if *runSTUN {
 		ss := stunserver.New(ctx)
 		go ss.ListenAndServe(net.JoinHostPort(listenHost, fmt.Sprint(*stunPort)))
+	}
+	if *tcpSTUNPort != 0 {
+		if *tcpSTUNPort > 65535 {
+			log.Fatal("invalid TCP STUN port")
+		}
+		ln, err := net.Listen("tcp4", net.JoinHostPort(listenHost, fmt.Sprint(*tcpSTUNPort)))
+		if err != nil {
+			log.Fatalf("TCP STUN listener: %v", err)
+		}
+		go func() {
+			if err := stunserver.ServeTCP(ctx, ln); err != nil {
+				log.Printf("TCP STUN: %v", err)
+			}
+		}()
 	}
 
 	cfg := loadConfig()

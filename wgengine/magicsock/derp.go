@@ -118,10 +118,11 @@ func (c *Conn) pickDERPFallback() tailcfg.DERPRegionID {
 	if !c.wantDerpLocked() {
 		return 0
 	}
-	ids := c.derpMap.RegionIDs()
+	ids := slices.DeleteFunc(c.derpMap.RegionIDs(), func(id tailcfg.DERPRegionID) bool {
+		return !c.derpMap.Regions[id].CanServeDERP()
+	})
 	if len(ids) == 0 {
-		// No DERP regions in non-nil map.
-		return 0
+		return 0 // the map may contain only STUN reflectors
 	}
 
 	// TODO: figure out which DERP region most of our peers are using,
@@ -135,7 +136,7 @@ func (c *Conn) pickDERPFallback() tailcfg.DERPRegionID {
 	// We used to do the above for legacy clients, but never updated
 	// it for disco.
 
-	if c.myDerp != 0 {
+	if slices.Contains(ids, c.myDerp) {
 		return c.myDerp
 	}
 
@@ -803,13 +804,16 @@ func (c *Conn) SendDERPPacketTo(dstKey key.NodePublic, regionID tailcfg.DERPRegi
 // to only using TCP port 443 outbound. If true, no UDP is allowed,
 // no STUN checks are performend, etc.
 func (c *Conn) SetOnlyTCP443(v bool) {
-	c.onlyTCP443.Store(v)
-	if v && (c.directTCP != nil || c.viaExit != nil) {
+	changed := c.onlyTCP443.Swap(v) != v
+	if v && (c.directTCP != nil || c.viaExit != nil) || changed && c.TCPRendezvousAvailable() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.onlyTCP443.Load() {
 			c.blockViaExitLocked()
 			c.directTCP.stop()
+		}
+		if c.TCPRendezvousAvailable() {
+			c.reconcileTCPRendezvousLocked()
 		}
 	}
 }

@@ -608,20 +608,17 @@ func TestPickDERPFallback(t *testing.T) {
 	c := newConn(t.Logf)
 	dm := &tailcfg.DERPMap{
 		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
-			1: {},
-			2: {},
-			3: {},
-			4: {},
-			5: {},
-			6: {},
-			7: {},
-			8: {},
+			9:  {Nodes: []*tailcfg.DERPNode{{STUNOnly: true}}},
+			10: {},
 		},
+	}
+	for id := tailcfg.DERPRegionID(1); id <= 8; id++ {
+		dm.Regions[id] = &tailcfg.DERPRegion{Nodes: []*tailcfg.DERPNode{{}}}
 	}
 	c.derpMap = dm
 	a := c.pickDERPFallback()
-	if a == 0 {
-		t.Fatalf("pickDERPFallback returned 0")
+	if !dm.Regions[a].CanServeDERP() {
+		t.Fatalf("pickDERPFallback returned non-DERP region %v", a)
 	}
 
 	// Test that it's consistent.
@@ -638,18 +635,29 @@ func TestPickDERPFallback(t *testing.T) {
 	for range 50 {
 		c = newConn(t.Logf)
 		c.derpMap = dm
-		got[c.pickDERPFallback()]++
+		id := c.pickDERPFallback()
+		if !dm.Regions[id].CanServeDERP() {
+			t.Fatalf("pickDERPFallback returned non-DERP region %v", id)
+		}
+		got[id]++
 	}
 	t.Logf("distribution: %v", got)
 	if len(got) < 2 {
 		t.Errorf("expected more than 1 node; got %v", got)
 	}
 
-	// Test that stickiness works.
-	const someNode = 123456
+	const someNode = 3
 	c.myDerp = someNode
 	if got := c.pickDERPFallback(); got != someNode {
 		t.Errorf("not sticky: got %v; want %v", got, someNode)
+	}
+	c.myDerp = 9 // STUN-only: no longer a usable home region.
+	if got := c.pickDERPFallback(); !dm.Regions[got].CanServeDERP() {
+		t.Errorf("got non-DERP region %v with unusable previous home", got)
+	}
+	c.derpMap = &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{9: dm.Regions[9]}}
+	if got := c.pickDERPFallback(); got != 0 {
+		t.Errorf("got %v for STUN-only map; want 0", got)
 	}
 
 	// TODO: test that disco-based clients changing to a new DERP

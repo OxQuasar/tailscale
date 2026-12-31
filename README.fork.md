@@ -1,7 +1,32 @@
 # OxQuasar Tailscale fork runbook
 
-Use `experiment/tailnet-via-exit` for both Linux pilots. It builds on
-`experiment/direct-tcp`. The upstream [README](README.md) is unchanged.
+## Automatic TCP rendezvous
+
+Use `experiment/direct-tcp-rendezvous` for the direct TCP transport between
+Mariposa and its selected exit node, Sammy. Once both run the Linux fork and a
+[public IPv4 TCP STUN reflector is configured](docs/tcp-rendezvous.md#operator-provision-a-tcp-stun-reflector-once),
+run one command per machine with the **fork CLI**:
+
+```sh
+# Sammy (already an approved exit node)
+sudo tailscale set --accept-exit-node-tcp-from=mariposa
+
+# Mariposa
+sudo tailscale set --exit-node=sammy --exit-node-transport=tcp
+```
+
+No certificate files, forwarded port on either peer, or daemon restart is
+needed to toggle it. DERP still carries the handshake messages, not the direct
+TCP data. Check `tailscale debug direct-tcp status` on both for `mode: tcp` and
+`connected: true`. See the [rendezvous runbook](docs/tcp-rendezvous.md) for
+build, deployment, and rollback. This does not route Mariposa–Thoth traffic via
+Sammy.
+
+## Fixed-address TCP and tailnet-via-exit pilots
+
+The instructions below are for `experiment/tailnet-via-exit`, which builds on
+`experiment/direct-tcp`. They are not needed for automatic TCP rendezvous.
+The upstream [README](README.md) is unchanged.
 
 | Feature | What it changes |
 | --- | --- |

@@ -291,6 +291,14 @@ func (v PrefsView) InternalExitNodePrior() tailcfg.StableNodeID { return v.ж.In
 // routed directly or via the exit node.
 func (v PrefsView) ExitNodeAllowLANAccess() bool { return v.ж.ExitNodeAllowLANAccess }
 
+// ExitNodeTransport is empty for automatic routing, "tcp" for direct IPv4
+// TCP rendezvous, or "auto" to explicitly restore the peer's normal mode.
+func (v PrefsView) ExitNodeTransport() string { return v.ж.ExitNodeTransport }
+
+// AcceptExitNodeTCPFrom is the one stable peer ID authorized to negotiate
+// experimental TCP with this exit node. The empty value disables it.
+func (v PrefsView) AcceptExitNodeTCPFrom() tailcfg.StableNodeID { return v.ж.AcceptExitNodeTCPFrom }
+
 // CorpDNS specifies whether to install the Tailscale network's
 // DNS configuration, if it exists. It is the internal name for
 // the "tailscale set --accept-dns=" flag.
@@ -520,6 +528,8 @@ var _PrefsViewNeedsRegeneration = Prefs(struct {
 	AutoExitNode               ExitNodeExpression
 	InternalExitNodePrior      tailcfg.StableNodeID
 	ExitNodeAllowLANAccess     bool
+	ExitNodeTransport          string
+	AcceptExitNodeTCPFrom      tailcfg.StableNodeID
 	CorpDNS                    bool
 	RunSSH                     bool
 	RunWebClient               bool

@@ -497,6 +497,7 @@ var _DERPNodeCloneNeedsRegeneration = DERPNode(struct {
 	IPv4             string
 	IPv6             string
 	STUNPort         int
+	TCPSTUNPort      uint16
 	STUNOnly         bool
 	DERPPort         int
 	InsecureForTests bool

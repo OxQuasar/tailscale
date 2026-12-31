@@ -129,6 +129,14 @@ type Prefs struct {
 	// routed directly or via the exit node.
 	ExitNodeAllowLANAccess bool
 
+	// ExitNodeTransport is empty for automatic routing, "tcp" for direct IPv4
+	// TCP rendezvous, or "auto" to explicitly restore the peer's normal mode.
+	ExitNodeTransport string `json:",omitempty"`
+
+	// AcceptExitNodeTCPFrom is the one stable peer ID authorized to negotiate
+	// experimental TCP with this exit node. The empty value disables it.
+	AcceptExitNodeTCPFrom tailcfg.StableNodeID `json:",omitempty"`
+
 	// CorpDNS specifies whether to install the Tailscale network's
 	// DNS configuration, if it exists. It is the internal name for
 	// the "tailscale set --accept-dns=" flag.
@@ -385,6 +393,8 @@ type MaskedPrefs struct {
 	AutoExitNodeSet               bool                `json:",omitempty"`
 	InternalExitNodePriorSet      bool                `json:",omitempty"` // Internal; can't be set by LocalAPI clients
 	ExitNodeAllowLANAccessSet     bool                `json:",omitempty"`
+	ExitNodeTransportSet          bool                `json:",omitempty"`
+	AcceptExitNodeTCPFromSet      bool                `json:",omitempty"`
 	CorpDNSSet                    bool                `json:",omitempty"`
 	RunSSHSet                     bool                `json:",omitempty"`
 	RunWebClientSet               bool                `json:",omitempty"`
@@ -700,6 +710,8 @@ func (p *Prefs) Equals(p2 *Prefs) bool {
 	// in the short-circuits.
 	return p.RouteAll == p2.RouteAll &&
 		p.ExitNodeAllowLANAccess == p2.ExitNodeAllowLANAccess &&
+		p.ExitNodeTransport == p2.ExitNodeTransport &&
+		p.AcceptExitNodeTCPFrom == p2.AcceptExitNodeTCPFrom &&
 		p.CorpDNS == p2.CorpDNS &&
 		p.RunSSH == p2.RunSSH &&
 		p.Sync.Normalized() == p2.Sync.Normalized() &&

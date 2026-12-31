@@ -1310,11 +1310,20 @@ func TestUpdatePrefs(t *testing.T) {
 			name:  "just_edit_reset",
 			flags: []string{"--reset"},
 			curPrefs: &ipn.Prefs{
-				ControlURL: ipn.DefaultControlURL,
-				Persist:    &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+				ControlURL:            ipn.DefaultControlURL,
+				Persist:               &persist.Persist{UserProfile: tailcfg.UserProfile{LoginName: "crawshaw.github"}},
+				ExitNodeTransport:     "auto",
+				AcceptExitNodeTCPFrom: "allowed-peer",
 			},
 			env: upCheckEnv{backendState: "Running"},
+			checkUpdatePrefsMutations: func(t *testing.T, prefs *ipn.Prefs) {
+				if prefs.ExitNodeTransport != "" || prefs.AcceptExitNodeTCPFrom != "" {
+					t.Errorf("reset rendezvous prefs = %q, %q; want both empty", prefs.ExitNodeTransport, prefs.AcceptExitNodeTCPFrom)
+				}
+			},
 			wantJustEditMP: &ipn.MaskedPrefs{
+				AcceptExitNodeTCPFromSet:  true,
+				ExitNodeTransportSet:      true,
 				AdvertiseRoutesSet:        true,
 				AdvertiseTagsSet:          true,
 				AppConnectorSet:           true,

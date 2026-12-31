@@ -56,6 +56,7 @@ const (
 	typeViaExitInvitation = MessageType(0x0a)
 	typeViaExitPing       = MessageType(0x0b)
 	typeViaExitPong       = MessageType(0x0c)
+	typeTCPRendezvous     = MessageType(0x0d)
 )
 
 const v0 = byte(0)
@@ -110,6 +111,8 @@ func Parse(p []byte) (Message, error) {
 		return parseViaExit(ver, p, parsePing, func(m *Ping) { m.ViaExit = true })
 	case typeViaExitPong:
 		return parseViaExit(ver, p, parsePong, func(m *Pong) { m.ViaExit = true })
+	case typeTCPRendezvous:
+		return parseTCPRendezvous(ver, p)
 	case TypeAllocateUDPRelayEndpointRequest:
 		return parseAllocateUDPRelayEndpointRequest(ver, p)
 	case TypeAllocateUDPRelayEndpointResponse:

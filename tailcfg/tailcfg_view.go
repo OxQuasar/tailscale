@@ -1893,6 +1893,10 @@ func (v DERPNodeView) IPv6() string { return v.ж.IPv6 }
 // To disable STUN on this node, use -1.
 func (v DERPNodeView) STUNPort() int { return v.ж.STUNPort }
 
+// TCPSTUNPort is an optional IPv4 TCP endpoint reflector for the fork's
+// direct TCP rendezvous. Zero means the server does not offer it.
+func (v DERPNodeView) TCPSTUNPort() uint16 { return v.ж.TCPSTUNPort }
+
 // STUNOnly marks a node as only a STUN server and not a DERP
 // server.
 func (v DERPNodeView) STUNOnly() bool { return v.ж.STUNOnly }
@@ -1924,6 +1928,7 @@ var _DERPNodeViewNeedsRegeneration = DERPNode(struct {
 	IPv4             string
 	IPv6             string
 	STUNPort         int
+	TCPSTUNPort      uint16
 	STUNOnly         bool
 	DERPPort         int
 	InsecureForTests bool

@@ -259,6 +259,10 @@ type DERPNode struct {
 	// To disable STUN on this node, use -1.
 	STUNPort int `json:",omitempty"`
 
+	// TCPSTUNPort is an optional IPv4 TCP endpoint reflector for the fork's
+	// direct TCP rendezvous. Zero means the server does not offer it.
+	TCPSTUNPort uint16 `json:",omitempty"`
+
 	// STUNOnly marks a node as only a STUN server and not a DERP
 	// server.
 	STUNOnly bool `json:",omitempty"`

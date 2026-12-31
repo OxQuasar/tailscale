@@ -81,6 +81,8 @@ var _PrefsCloneNeedsRegeneration = Prefs(struct {
 	AutoExitNode               ExitNodeExpression
 	InternalExitNodePrior      tailcfg.StableNodeID
 	ExitNodeAllowLANAccess     bool
+	ExitNodeTransport          string
+	AcceptExitNodeTCPFrom      tailcfg.StableNodeID
 	CorpDNS                    bool
 	RunSSH                     bool
 	RunWebClient               bool

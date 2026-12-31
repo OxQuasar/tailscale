@@ -19,9 +19,11 @@ import (
 	"tailscale.com/cmd/tailscale/cli/ffcomplete"
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netutil"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/safesocket"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsconst"
 	"tailscale.com/types/opt"
 	"tailscale.com/types/views"
@@ -48,6 +50,8 @@ type setArgsT struct {
 	acceptDNS                  bool
 	exitNodeIP                 string
 	exitNodeAllowLANAccess     bool
+	exitNodeTransport          string
+	acceptExitNodeTCPFrom      string
 	shieldsUp                  bool
 	runSSH                     bool
 	runWebClient               bool
@@ -114,6 +118,10 @@ func newSetFlagSet(goos string, setArgs *setArgsT) *flag.FlagSet {
 	}
 	switch goos {
 	case "linux":
+		if buildfeatures.HasDebug && buildfeatures.HasNATTraversal {
+			setf.StringVar(&setArgs.exitNodeTransport, "exit-node-transport", "", "transport for the selected exit node: auto (negotiate normal), experimental tcp, or empty (clear locally)")
+			setf.StringVar(&setArgs.acceptExitNodeTCPFrom, "accept-exit-node-tcp-from", "", "one tailnet peer permitted to negotiate direct TCP with this exit node (empty to disable)")
+		}
 		setf.BoolVar(&setArgs.snat, "snat-subnet-routes", true, "source NAT traffic to local routes advertised with --advertise-routes")
 		setf.BoolVar(&setArgs.statefulFiltering, "stateful-filtering", false, "apply stateful filtering to forwarded packets (subnet routers, exit nodes, and so on)")
 		setf.StringVar(&setArgs.netfilterMode, "netfilter-mode", defaultNetfilterMode(), "netfilter mode (one of on, nodivert, off)")
@@ -210,6 +218,21 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 	if maskedPrefs.IsEmpty() {
 		return flag.ErrHelp
 	}
+	if maskedPrefs.ExitNodeTransportSet {
+		switch setArgs.exitNodeTransport {
+		case "", "auto", "tcp":
+			maskedPrefs.ExitNodeTransport = setArgs.exitNodeTransport
+		default:
+			return errors.New("--exit-node-transport must be auto, tcp, or empty")
+		}
+	}
+	if maskedPrefs.AcceptExitNodeTCPFromSet && setArgs.acceptExitNodeTCPFrom != "" {
+		id, err := tcpExitPeerID(st, setArgs.acceptExitNodeTCPFrom)
+		if err != nil {
+			return err
+		}
+		maskedPrefs.AcceptExitNodeTCPFrom = id
+	}
 
 	curPrefs, err := localClient.GetPrefs(ctx)
 	if err != nil {
@@ -289,6 +312,30 @@ func runSet(ctx context.Context, args []string) (retErr error) {
 	}
 
 	return nil
+}
+
+// tcpExitPeerID resolves a peer name or stable node ID for the TCP allowlist.
+func tcpExitPeerID(st *ipnstate.Status, name string) (tailcfg.StableNodeID, error) {
+	name = strings.TrimSuffix(name, ".")
+	var id tailcfg.StableNodeID
+	for _, p := range st.Peer {
+		if p == nil || p.ID.IsZero() {
+			continue
+		}
+		dns := strings.TrimSuffix(p.DNSName, ".")
+		base, _, _ := strings.Cut(dns, ".")
+		if name != string(p.ID) && !strings.EqualFold(name, dns) && !strings.EqualFold(name, base) && !strings.EqualFold(name, p.HostName) {
+			continue
+		}
+		if id != "" && id != p.ID {
+			return "", fmt.Errorf("ambiguous TCP exit peer %q; use its stable node ID", name)
+		}
+		id = p.ID
+	}
+	if id == "" {
+		return "", fmt.Errorf("TCP exit peer %q not found", name)
+	}
+	return id, nil
 }
 
 // calcAdvertiseRoutesForSet returns the new value for Prefs.AdvertiseRoutes based on the

@@ -450,12 +450,18 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 	}
 
 	if !env.upArgs.reset {
+		// Rendezvous is configured by set, not by up's flag set.
+		prefs.ExitNodeTransport = curPrefs.ExitNodeTransport
+		prefs.AcceptExitNodeTCPFrom = curPrefs.AcceptExitNodeTCPFrom
 		applyImplicitPrefs(prefs, curPrefs, env)
 
 		simpleUp, err = checkForAccidentalSettingReverts(prefs, curPrefs, env)
 		if err != nil {
 			return false, nil, err
 		}
+	} else {
+		prefs.ExitNodeTransport = ""
+		prefs.AcceptExitNodeTCPFrom = ""
 	}
 
 	controlURLChanged := !bareUp &&
@@ -499,6 +505,8 @@ func updatePrefs(prefs, curPrefs *ipn.Prefs, env upCheckEnv) (simpleUp bool, jus
 		visitFlags := env.flagSet.Visit
 		if env.upArgs.reset {
 			visitFlags = env.flagSet.VisitAll
+			justEditMP.ExitNodeTransportSet = true
+			justEditMP.AcceptExitNodeTCPFromSet = true
 		}
 		if !bareUp && prefs.AutoExitNode.IsSet() {
 			justEditMP.AutoExitNodeSet = true
@@ -980,6 +988,8 @@ func init() {
 	addPrefFlagMapping("snat-subnet-routes", "NoSNAT")
 	addPrefFlagMapping("stateful-filtering", "NoStatefulFiltering")
 	addPrefFlagMapping("exit-node-allow-lan-access", "ExitNodeAllowLANAccess")
+	addPrefFlagMapping("exit-node-transport", "ExitNodeTransport")
+	addPrefFlagMapping("accept-exit-node-tcp-from", "AcceptExitNodeTCPFrom")
 	addPrefFlagMapping("unattended", "ForceDaemon")
 	addPrefFlagMapping("operator", "OperatorUser")
 	addPrefFlagMapping("ssh", "RunSSH")

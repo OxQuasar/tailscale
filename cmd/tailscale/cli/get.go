@@ -145,6 +145,10 @@ func prefValue(flagName string, prefs *ipn.Prefs, st *ipnstate.Status) any {
 		return ""
 	case "exit-node-allow-lan-access":
 		return prefs.ExitNodeAllowLANAccess
+	case "exit-node-transport":
+		return prefs.ExitNodeTransport
+	case "accept-exit-node-tcp-from":
+		return string(prefs.AcceptExitNodeTCPFrom)
 	case "shields-up":
 		return prefs.ShieldsUp
 	case "ssh":

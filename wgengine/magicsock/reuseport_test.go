@@ -72,6 +72,10 @@ func TestUDPSocketsOne(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := []string{"ReceiveIPv4", "ReceiveIPv6", "ReceiveDERP"}
+			if c.TCPRendezvousAvailable() {
+				// The persistent TCP receiver is independent of UDP socket reuse.
+				want = append(want, receiveDirectTCPName)
+			}
 			if got := c.bind.ReceiveNames(); !slices.Equal(got, want) {
 				t.Errorf("ReceiveNames = %q, want %q", got, want)
 			}

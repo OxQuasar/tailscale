@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,13 +60,14 @@ type directTCPConfig struct {
 	PeerCert string               `json:"peer_cert_file"`
 }
 
-// directTCP is allocated only when explicitly configured. Its receiver belongs
-// to a single Bind.Open generation; enabling the transport doesn't rebind UDP.
-// Conn.mu serializes changes to run. Workers never acquire Conn.mu.
+// directTCP is the transport shared by fixed-address and rendezvous modes.
+// Its receiver belongs to one Bind.Open generation; enabling either mode
+// doesn't rebind UDP. Conn.mu serializes replacement of runs.
 type directTCP struct {
 	cfg      directTCPConfig
 	tls      *tls.Config
-	via      *viaExit // immutable after startup
+	via      *viaExit       // immutable after startup
+	auto     *tcpRendezvous // immutable after startup; mutually exclusive with fixed-address config
 	run      atomic.Pointer[directTCPRun]
 	rx       atomic.Pointer[directTCPReceiver]
 	txBytes  atomic.Uint64
@@ -89,15 +91,17 @@ func (m directTCPMode) String() string {
 }
 
 type directTCPRun struct {
-	peer    *endpoint
-	expiry  time.Time
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	session atomic.Pointer[directTCPSession]
+	peer            *endpoint
+	expiry          time.Time
+	ctx             context.Context
+	cancel          context.CancelFunc
+	done            chan struct{}
+	session         atomic.Pointer[directTCPSession]
+	relayRendezvous *tcpRendezvousRun // nil for fixed-address configuration
 
 	// The selected mode survives disconnects. Only the listener's acceptance
 	// of a mode request or the dialer's receipt of its echo can change it.
+	modeMu    sync.Mutex    // serializes negotiation with rendezvous run replacement
 	mode      atomic.Uint32 // directTCPMode
 	request   directTCPMode // dialer only, immutable after publication
 	confirmed chan struct{} // closed by the dialer worker on the first acknowledgement
@@ -215,6 +219,8 @@ type DirectTCPStatus struct {
 	Blocked       bool                 `json:"blocked"`
 	Mode          string               `json:"mode"`
 	RequestedMode string               `json:"requested_mode,omitempty"`
+	Transport     string               `json:"transport,omitempty"`
+	Detail        string               `json:"detail,omitempty"`
 	Pending       bool                 `json:"pending"`
 	TxBytes       uint64               `json:"tx_bytes"`
 	TxFrames      uint64               `json:"tx_frames"`
@@ -232,12 +238,30 @@ func (c *Conn) DebugDirectTCPStatus() DirectTCPStatus {
 	status.Peer, status.Role = t.cfg.Peer, t.cfg.Role
 	status.TxBytes, status.TxFrames = t.txBytes.Load(), t.txFrames.Load()
 	status.RxBytes, status.RxFrames = t.rxBytes.Load(), t.rxFrames.Load()
+	if t.auto != nil {
+		status.Transport = "rendezvous"
+		if detail := t.auto.status.Load(); detail != nil {
+			status.Detail = *detail
+		}
+	} else {
+		status.Transport = "fixed-address"
+	}
 	if r := t.run.Load(); r != nil {
 		status.Enabled = true
 		status.Blocked = r.ctx.Err() != nil
 		status.Connected = !status.Blocked && r.session.Load() != nil
 		status.Mode = r.selectedMode().String()
-		if t.cfg.Role == "dial" {
+		if ar := r.relayRendezvous; ar != nil {
+			status.Peer = ar.stableID
+			status.Role = "dial"
+			if ar.server {
+				status.Role = "listen"
+			}
+			if detail := ar.status.Load(); detail != nil {
+				status.Detail = *detail
+			}
+		}
+		if status.Role == "dial" {
 			status.RequestedMode = r.request.String()
 			status.Pending = !status.Blocked && !r.isConfirmed()
 		}
@@ -288,7 +312,10 @@ func (c *Conn) requestDirectTCPMode(on bool) (*directTCPRun, error) {
 		if !on {
 			return nil, nil
 		}
-		return nil, errors.New("direct TCP is not configured (set TS_DEBUG_DIRECT_TCP_CONFIG before daemon start)")
+		return nil, errors.New("direct TCP is not configured")
+	}
+	if t.auto != nil {
+		return nil, errors.New("debug direct-tcp on/off requires fixed-address configuration; use tailscale set for TCP rendezvous")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -390,6 +417,10 @@ func (c *Conn) directTCPPolicyAllowsLocked() bool {
 // until the operator explicitly turns it off. The caller holds Conn.mu.
 func (c *Conn) checkDirectTCPPeerLocked() {
 	if t := c.directTCP; t != nil {
+		if t.auto != nil {
+			c.reconcileTCPRendezvousLocked()
+			return
+		}
 		if r := t.run.Load(); r != nil {
 			n := c.peersByID[r.peer.nodeID]
 			ep, _ := c.peerMap.endpointForNodeKey(r.peer.publicKey)
@@ -404,7 +435,12 @@ func (c *Conn) checkDirectTCPPeerLocked() {
 func (t *directTCP) stop() {
 	if t != nil {
 		if r := t.run.Load(); r != nil {
-			r.stop()
+			if t.auto != nil {
+				// Rendezvous workers may need Conn.mu to send a control message.
+				r.cancel()
+			} else {
+				r.stop()
+			}
 		}
 	}
 }
@@ -459,6 +495,10 @@ func (t *directTCP) runConnections(r *directTCPRun, ln net.Listener, dial netns.
 }
 
 func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(string, ...any)) bool {
+	return t.serveTLS(r, raw, server, t.tls, logf)
+}
+
+func (t *directTCP) serveTLS(r *directTCPRun, raw net.Conn, server bool, cfg *tls.Config, logf func(string, ...any)) bool {
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -468,9 +508,9 @@ func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(
 	defer context.AfterFunc(r.ctx, func() { raw.Close() })()
 	var secure *tls.Conn
 	if server {
-		secure = tls.Server(raw, t.tls)
+		secure = tls.Server(raw, cfg)
 	} else {
-		secure = tls.Client(raw, t.tls)
+		secure = tls.Client(raw, cfg)
 	}
 	hctx, cancel := context.WithTimeout(r.ctx, directTCPTimeout)
 	err := secure.HandshakeContext(hctx)
@@ -488,9 +528,14 @@ func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(
 		}
 		return false
 	}
+	if ar := r.relayRendezvous; ar != nil {
+		ar.status.Store(nil)
+	}
 	if mode == directTCPNormal {
 		if !server {
-			t.run.CompareAndSwap(r, nil)
+			if r.relayRendezvous == nil {
+				t.run.CompareAndSwap(r, nil)
+			}
 			close(r.confirmed)
 		}
 		return true // control-only connection; don't start WireGuard I/O
@@ -617,10 +662,13 @@ func (r *directTCPRun) negotiateMode(c net.Conn, listener bool) (directTCPMode, 
 	if listener {
 		r.stopSession() // only a valid, authenticated request can replace the data session
 	}
+	r.modeMu.Lock()
 	if err := r.ctx.Err(); err != nil {
+		r.modeMu.Unlock()
 		return directTCPNormal, err
 	}
 	r.mode.Store(uint32(mode))
+	r.modeMu.Unlock()
 	if listener {
 		if err := writeDirectTCPMode(c, mode); err != nil {
 			return directTCPNormal, err
@@ -709,8 +757,10 @@ func (t *directTCP) write(ctx context.Context, c net.Conn, tx <-chan directTCPBa
 
 func (c *Conn) directTCPRunForPeer(ep *endpoint) *directTCPRun {
 	if t := c.directTCP; t != nil && ep != nil {
-		if r := t.run.Load(); r != nil && r.peer.nodeID == ep.nodeID && r.selectedMode() == directTCPRequired {
-			return r
+		if r := t.run.Load(); r != nil && r.peer.nodeID == ep.nodeID && r.peer.publicKey == ep.publicKey && r.selectedMode() == directTCPRequired {
+			if ar := r.relayRendezvous; ar == nil || ar.stableID == ep.stableID {
+				return r
+			}
 		}
 	}
 	return nil
