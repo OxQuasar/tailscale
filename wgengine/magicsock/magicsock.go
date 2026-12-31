@@ -219,6 +219,7 @@ type Conn struct {
 
 	// directTCP is the optional experimental underlay, nil unless configured.
 	directTCP *directTCP
+	viaExit   *viaExit // optional single-pair Peer Relay circuit
 
 	// bind is the wireguard-go conn.Bind for Conn.
 	bind *connBind
@@ -604,6 +605,9 @@ type UDPRelayAllocResp struct {
 	ReqRxFromNodeKey key.NodePublic
 	// ReqRxFromDiscoKey is copied from [UDPRelayAllocReq.RxFromDiscoKey].
 	ReqRxFromDiscoKey key.DiscoPublic
+	// WithLiveAllocation lets the local TCP bridge use this exact server
+	// allocation. It is never serialized or sent to a peer.
+	WithLiveAllocation func(port uint16, use func()) bool
 	// Message is the disco message.
 	Message *disco.AllocateUDPRelayEndpointResponse
 }
@@ -653,6 +657,7 @@ func (c *Conn) onUDPRelayAllocResp(allocResp UDPRelayAllocResp) {
 	if disco.key().Compare(allocResp.ReqRxFromDiscoKey) != 0 {
 		return
 	}
+	c.noteViaExitAllocationLocked(allocResp)
 	ep.mu.Lock()
 	defer ep.mu.Unlock()
 	derpAddr := ep.derpAddr
@@ -676,8 +681,17 @@ func NewConn(opts Options) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("magicsock: direct TCP config: %w", err)
 	}
+	viaExit, err := loadViaExit(directTCP)
+	if err != nil {
+		return nil, fmt.Errorf("magicsock: tailnet via exit config: %w", err)
+	}
+	if viaExit != nil && directTCP != nil && viaExit.cfg.Role != viaExitTarget {
+		directTCP.via = viaExit
+		directTCP.tls.NextProtos = []string{directTCPRelayProtocol, directTCPProtocol}
+	}
 	c := newConn(opts.logf())
 	c.directTCP = directTCP
+	c.viaExit = viaExit
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1609,6 +1623,9 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 		// deemed "under handshake load" and ends up transmitting a cookie reply
 		// using the received [conn.Endpoint] in [device.SendHandshakeCookie].
 		// Suppress that UDP reply for an address associated with our TCP peer.
+		if pin := c.viaExitPin(ep.maybeEP); pin != nil && !c.viaExitAcceptUDP(pin, ep.src) {
+			return errViaExitUnavailable
+		}
 		if c.directTCPRunForPeer(ep.maybeEP) != nil {
 			return errDirectTCPDisconnected
 		}
@@ -2066,6 +2083,9 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		de, ok := c.peerMap.endpointForEpAddr(src)
 		c.mu.Unlock()
 		if !ok {
+			if c.viaExitRejectIngress(nil, src, b) {
+				return false, false
+			}
 			// TODO(jwhited): reuse [lazyEndpoint] across calls to receiveIP()
 			//  for the same batch & [epAddr] src.
 			rp.Endpoint = &lazyEndpoint{c: c, src: src}
@@ -2075,6 +2095,9 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		cache.de = de
 		cache.gen = de.numStopAndReset()
 		ep = de
+	}
+	if c.viaExitRejectIngress(ep, src, b) {
+		return false, false
 	}
 	now := mono.Now()
 	ep.lastRecvUDPAny.Store(now)
@@ -2143,7 +2166,13 @@ func (c *Conn) sendDiscoAllocateUDPRelayEndpointRequest(dst epAddr, dstKey key.N
 //
 // The dstKey should only be non-zero if the dstDisco key
 // unambiguously maps to exactly one peer.
-func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel) (sent bool, err error) {
+func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel) (bool, error) {
+	return c.sendDiscoMessageOn(dst, dstKey, dstDisco, m, logLevel, nil)
+}
+
+// sendDiscoMessageOn optionally sends the sealed datagram over an explicitly
+// chosen transport instead of the stock UDP or DERP path.
+func (c *Conn) sendDiscoMessageOn(dst epAddr, dstKey key.NodePublic, dstDisco key.DiscoPublic, m disco.Message, logLevel discoLogLevel, send func([]byte) error) (sent bool, err error) {
 	isDERP := dst.ap.Addr() == tailcfg.DerpMagicIPAddr
 	if _, isPong := m.(*disco.Pong); isPong && !isDERP && dst.ap.Addr().Is4() {
 		time.Sleep(debugIPv4DiscoPingPenalty())
@@ -2211,6 +2240,10 @@ func (c *Conn) sendDiscoMessage(dst epAddr, dstKey key.NodePublic, dstDisco key.
 	box := di.sharedKey.Seal(m.AppendMarshal(nil))
 	pkt = append(pkt, box...)
 	const isDisco = true
+	if send != nil {
+		err := send(pkt)
+		return err == nil, err
+	}
 	sent, err = c.sendAddr(dst.ap, dstKey, pkt, isDisco, dst.vni.IsSet())
 	if sent {
 		if logLevel == discoLog || (logLevel == discoVerboseLog && debugDisco()) {
@@ -2259,6 +2292,7 @@ const (
 	discoRXPathUDP       discoRXPath = "UDP socket"
 	discoRXPathDERP      discoRXPath = "DERP"
 	discoRXPathRawSocket discoRXPath = "raw socket"
+	discoRXPathViaExit   discoRXPath = "tailnet via exit"
 )
 
 const discoHeaderLen = len(disco.Magic) + key.DiscoPublicRawLen
@@ -2483,17 +2517,44 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 			c.logf("[unexpected] %T packets should not come from a relay server with Geneve control bit set", dm)
 			return
 		}
-		c.relayManager.handleRxDiscoMsg(c, challenge, key.NodePublic{}, di.discoKey, src)
+		c.relayManager.handleRxDiscoMsgOn(c, challenge, key.NodePublic{}, di.discoKey, src, via == discoRXPathViaExit)
 		metricRecvDiscoBindUDPRelayEndpointChallenge.Add(1)
 		return
+	}
+
+	if via == discoRXPathViaExit {
+		switch m := dm.(type) {
+		case *disco.Ping:
+			if !m.ViaExit {
+				return
+			}
+		case *disco.Pong:
+			if !m.ViaExit {
+				return
+			}
+		default:
+			return
+		}
 	}
 
 	switch dm := dm.(type) {
 	case *disco.Ping:
 		metricRecvDiscoPing.Add(1)
+		if dm.ViaExit {
+			if buildfeatures.HasNATTraversal && !isDERP && src.vni.IsSet() {
+				c.relayManager.handleRxDiscoMsgOn(c, dm, key.NodePublic{}, sender, src, via == discoRXPathViaExit)
+			}
+			return
+		}
 		c.handlePingLocked(dm, src, di, derpNodeSrc)
 	case *disco.Pong:
 		metricRecvDiscoPong.Add(1)
+		if dm.ViaExit {
+			if buildfeatures.HasNATTraversal && !isDERP && src.vni.IsSet() {
+				c.relayManager.handleRxDiscoMsgOn(c, dm, key.NodePublic{}, sender, src, via == discoRXPathViaExit)
+			}
+			return
+		}
 		// There might be multiple nodes for the sender's DiscoKey.
 		// Ask each to handle it, stopping once one reports that
 		// the Pong's TxID was theirs.
@@ -2966,6 +3027,7 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 		return nil
 	}
 	c.directTCP.stop()
+	c.blockViaExitLocked()
 	c.privateKey = newKey
 	c.havePrivateKey.Store(!newKey.IsZero())
 
@@ -3093,6 +3155,7 @@ func capVerIsRelayCapable(version tailcfg.CapabilityVersion) bool {
 func (c *Conn) SetFilter(f *filter.Filter) {
 	c.mu.Lock()
 	c.filt = f
+	c.checkViaExitLocked()
 	self := c.self
 	peers := c.peerSnapshotLocked()
 	relayClientEnabled := c.relayClientEnabled
@@ -3311,6 +3374,7 @@ func (c *Conn) updateNodes(self tailcfg.NodeView, peers []tailcfg.NodeView, isCa
 	}
 	c.usingCachedNetmap.Store(isCached)
 	defer c.checkDirectTCPPeerLocked()
+	defer c.checkViaExitLocked()
 
 	metricNumPeers.Set(int64(len(peers)))
 	selfWasValid := c.self.Valid()
@@ -3482,6 +3546,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 	ep = &endpoint{
 		c:                 c,
 		nodeID:            n.ID(),
+		stableID:          n.StableID(),
 		publicKey:         n.Key(),
 		publicKeyHex:      n.Key().UntypedHexString(),
 		heartbeatDisabled: flags.heartbeatDisabled,
@@ -3558,6 +3623,7 @@ func (c *Conn) UpsertPeer(n tailcfg.NodeView) {
 	}
 	c.upsertPeerLocked(n, flags, debugRingBufferSize(len(c.peersByID)))
 	c.checkDirectTCPPeerLocked()
+	c.checkViaExitLocked()
 
 	var relayUpsert candidatePeerRelay
 	relayQualifies := false
@@ -3611,6 +3677,7 @@ func (c *Conn) removePeerLocked(nid tailcfg.NodeID) (prev tailcfg.NodeView, ok b
 	}
 	delete(c.peersByID, nid)
 	c.checkDirectTCPPeerLocked()
+	c.checkViaExitLocked()
 	delete(c.derpRoute, prev.Key())
 	delete(c.peerLastDerp, prev.Key())
 	if ep, ok := c.peerMap.endpointForNodeID(nid); ok {
@@ -3749,7 +3816,7 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error) 
 	}
 	fns = append(fns, c.mkReceiveDERPFunc())
 	if t := c.directTCP; t != nil {
-		fns = append(fns, t.openReceiver())
+		fns = append(fns, t.openReceiver(c.Conn))
 	}
 	return fns, c.LocalPort(), nil
 }

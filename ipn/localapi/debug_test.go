@@ -81,15 +81,17 @@ func TestServeDevSetStateStore(t *testing.T) {
 	}
 }
 
-func TestServeDebugDirectTCPAccess(t *testing.T) {
+func TestServeDebugTransportAccess(t *testing.T) {
 	t.Parallel()
-	for _, action := range []string{"on", "off", "status"} {
-		h := &Handler{PermitRead: true}
-		req := httptest.NewRequest(http.MethodPost, "/localapi/v0/debug?action=direct-tcp-"+action, nil)
-		w := httptest.NewRecorder()
-		h.serveDebug(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Errorf("read-only direct TCP %s returned %d, want %d", action, w.Code, http.StatusForbidden)
+	for _, transport := range []string{"direct-tcp", "tailnet-via-exit"} {
+		for _, action := range []string{"on", "off", "status"} {
+			h := &Handler{PermitRead: true}
+			req := httptest.NewRequest(http.MethodPost, "/localapi/v0/debug?action="+transport+"-"+action, nil)
+			w := httptest.NewRecorder()
+			h.serveDebug(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("read-only %s %s returned %d, want %d", transport, action, w.Code, http.StatusForbidden)
+			}
 		}
 	}
 }

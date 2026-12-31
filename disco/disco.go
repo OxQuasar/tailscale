@@ -51,6 +51,11 @@ const (
 	TypeCallMeMaybeVia                   = MessageType(0x07)
 	TypeAllocateUDPRelayEndpointRequest  = MessageType(0x08)
 	TypeAllocateUDPRelayEndpointResponse = MessageType(0x09)
+
+	// These fork-only messages do not opt stock peers into the circuit.
+	typeViaExitInvitation = MessageType(0x0a)
+	typeViaExitPing       = MessageType(0x0b)
+	typeViaExitPong       = MessageType(0x0c)
 )
 
 const v0 = byte(0)
@@ -99,6 +104,12 @@ func Parse(p []byte) (Message, error) {
 		return parseBindUDPRelayEndpointAnswer(ver, p)
 	case TypeCallMeMaybeVia:
 		return parseCallMeMaybeVia(ver, p)
+	case typeViaExitInvitation:
+		return parseViaExit(ver, p, parseCallMeMaybeVia, func(m *CallMeMaybeVia) { m.ViaExit = true })
+	case typeViaExitPing:
+		return parseViaExit(ver, p, parsePing, func(m *Ping) { m.ViaExit = true })
+	case typeViaExitPong:
+		return parseViaExit(ver, p, parsePong, func(m *Pong) { m.ViaExit = true })
 	case TypeAllocateUDPRelayEndpointRequest:
 		return parseAllocateUDPRelayEndpointRequest(ver, p)
 	case TypeAllocateUDPRelayEndpointResponse:
@@ -106,6 +117,17 @@ func Parse(p []byte) (Message, error) {
 	default:
 		return nil, fmt.Errorf("unknown message type 0x%02x", byte(t))
 	}
+}
+
+func parseViaExit[T any](ver uint8, p []byte, parse func(uint8, []byte) (*T, error), mark func(*T)) (*T, error) {
+	if ver != v0 {
+		return nil, fmt.Errorf("unsupported tailnet via exit message version %d", ver)
+	}
+	m, err := parse(ver, p)
+	if err == nil {
+		mark(m)
+	}
+	return m, err
 }
 
 // Message a discovery message.
@@ -145,6 +167,8 @@ type Ping struct {
 	// Padding is the number of 0 bytes at the end of the
 	// message. (It's used to probe path MTU.)
 	Padding int
+
+	ViaExit bool // Use the pilot-only probe instead of a stock Ping.
 }
 
 // PingLen is the length of a marshalled ping message, without the message
@@ -158,7 +182,11 @@ func (m *Ping) AppendMarshal(b []byte) []byte {
 		dataLen += key.NodePublicRawLen
 	}
 
-	ret, d := appendMsgHeader(b, TypePing, v0, dataLen+m.Padding)
+	typ := TypePing
+	if m.ViaExit {
+		typ = typeViaExitPing
+	}
+	ret, d := appendMsgHeader(b, typ, v0, dataLen+m.Padding)
 	n := copy(d, m.TxID[:])
 	if hasKey {
 		m.NodeKey.AppendTo(d[:n])
@@ -251,8 +279,9 @@ func parseCallMeMaybe(ver uint8, p []byte) (m *CallMeMaybe, err error) {
 // It includes the sender's source IP + port, so it's effectively a
 // STUN response.
 type Pong struct {
-	TxID [12]byte
-	Src  netip.AddrPort // 18 bytes (16+2) on the wire; v4-mapped ipv6 for IPv4
+	TxID    [12]byte
+	Src     netip.AddrPort // 18 bytes (16+2) on the wire; v4-mapped ipv6 for IPv4
+	ViaExit bool           // Reply to a pilot probe, not a stock Ping.
 }
 
 // pongLen is the length of a marshalled pong message, without the message
@@ -260,7 +289,11 @@ type Pong struct {
 const pongLen = 12 + 16 + 2
 
 func (m *Pong) AppendMarshal(b []byte) []byte {
-	ret, d := appendMsgHeader(b, TypePong, v0, pongLen)
+	typ := TypePong
+	if m.ViaExit {
+		typ = typeViaExitPong
+	}
+	ret, d := appendMsgHeader(b, typ, v0, pongLen)
 	d = d[copy(d, m.TxID[:]):]
 	ip16 := m.Src.Addr().As16()
 	d = d[copy(d, ip16[:]):]
@@ -639,11 +672,16 @@ func (m *UDPRelayEndpoint) decode(b []byte) error {
 // CallMeMaybeVia paths.
 type CallMeMaybeVia struct {
 	UDPRelayEndpoint
+	ViaExit bool // Use the pilot-only invitation instead of ordinary Peer Relay.
 }
 
 func (m *CallMeMaybeVia) AppendMarshal(b []byte) []byte {
 	endpointsLen := epLength * len(m.AddrPorts)
-	ret, p := appendMsgHeader(b, TypeCallMeMaybeVia, v0, udpRelayEndpointLenMinusAddrPorts+endpointsLen)
+	typ := TypeCallMeMaybeVia
+	if m.ViaExit {
+		typ = typeViaExitInvitation
+	}
+	ret, p := appendMsgHeader(b, typ, v0, udpRelayEndpointLenMinusAddrPorts+endpointsLen)
 	m.encode(p)
 	return ret
 }

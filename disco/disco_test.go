@@ -176,6 +176,30 @@ func TestMarshalAndParse(t *testing.T) {
 	}
 }
 
+func TestViaExitDiscoTypes(t *testing.T) {
+	for _, tt := range []struct {
+		msg Message
+		typ MessageType
+	}{
+		{&CallMeMaybeVia{ViaExit: true, UDPRelayEndpoint: UDPRelayEndpoint{AddrPorts: []netip.AddrPort{mustIPPort("192.0.2.1:1234")}}}, typeViaExitInvitation},
+		{&Ping{ViaExit: true}, typeViaExitPing},
+		{&Pong{ViaExit: true, Src: mustIPPort("192.0.2.1:1234")}, typeViaExitPong},
+	} {
+		p := tt.msg.AppendMarshal(nil)
+		if MessageType(p[0]) != tt.typ {
+			t.Fatalf("%T has wire type %#x, want %#x", tt.msg, p[0], tt.typ)
+		}
+		got, err := Parse(p)
+		if err != nil || !reflect.DeepEqual(got, tt.msg) {
+			t.Fatalf("%T round trip = (%v, %v), want %v", tt.msg, got, err, tt.msg)
+		}
+		p[1]++
+		if _, err := Parse(p); err == nil {
+			t.Fatalf("%T accepted unknown pilot message version", tt.msg)
+		}
+	}
+}
+
 func mustIPPort(s string) netip.AddrPort {
 	ipp, err := netip.ParseAddrPort(s)
 	if err != nil {

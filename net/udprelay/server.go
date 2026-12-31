@@ -75,6 +75,7 @@ type Server struct {
 	uc6                 []batching.Conn // length may be zero if udp6 bind fails
 	uc6Port             uint16          // zero if len(uc6) is zero, otherwise nonzero
 	closeOnce           sync.Once
+	bridgeMu            sync.RWMutex // excludes loopback injection while closing the listener
 	wg                  sync.WaitGroup
 	closeCh             chan struct{}
 	netChecker          *netcheck.Client
@@ -698,9 +699,30 @@ func (s *Server) bindSockets(desiredPort uint16) error {
 	return nil
 }
 
+// WithLiveAllocation runs use if port is this server's IPv4 port and the
+// exact allocation still belongs to this server. It excludes closing the
+// listener while use injects a datagram into it from the private TCP bridge.
+// use must be short and must not call back into Server.
+func (s *Server) WithLiveAllocation(port uint16, vni uint32, lamportID uint64, use func()) bool {
+	s.bridgeMu.RLock()
+	defer s.bridgeMu.RUnlock()
+	select {
+	case <-s.closeCh:
+		return false
+	default:
+	}
+	a, ok := s.serverEndpointByVNI.Load(vni)
+	if port != s.uc4Port || !ok || a.(*serverEndpoint).lamportID != lamportID {
+		return false
+	}
+	use()
+	return true
+}
+
 // Close closes the server.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.bridgeMu.Lock()
 		for _, uc4 := range s.uc4 {
 			uc4.Close()
 		}
@@ -708,6 +730,7 @@ func (s *Server) Close() error {
 			uc6.Close()
 		}
 		close(s.closeCh)
+		s.bridgeMu.Unlock()
 		s.wg.Wait()
 		// s.mu must not be held while s.wg.Wait'ing, otherwise we can
 		// deadlock. The goroutines we are waiting on to return can also

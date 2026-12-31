@@ -777,6 +777,9 @@ func (c *Conn) processDERPReadResult(dm derpReadResult, b []byte) (n int, ep *en
 		return 0, nil
 	}
 
+	if c.viaExitRejectIngress(ep, srcAddr, b[:n]) {
+		return 0, nil
+	}
 	ep.noteRecvActivity(srcAddr, mono.Now())
 	if update := c.connCounter.Load(); update != nil {
 		update(0, netip.AddrPortFrom(ep.nodeAddr, 0), srcAddr.ap, 1, dm.n, true)
@@ -801,11 +804,12 @@ func (c *Conn) SendDERPPacketTo(dstKey key.NodePublic, regionID tailcfg.DERPRegi
 // no STUN checks are performend, etc.
 func (c *Conn) SetOnlyTCP443(v bool) {
 	c.onlyTCP443.Store(v)
-	if t := c.directTCP; v && t != nil {
+	if v && (c.directTCP != nil || c.viaExit != nil) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.onlyTCP443.Load() {
-			t.stop()
+			c.blockViaExitLocked()
+			c.directTCP.stop()
 		}
 	}
 }

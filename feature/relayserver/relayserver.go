@@ -87,6 +87,7 @@ func newExtension(logf logger.Logf, sb ipnext.SafeBackend) (ipnext.Extension, er
 type relayServer interface {
 	Close() error
 	AllocateEndpoint(discoA, discoB key.DiscoPublic) (endpoint.ServerEndpoint, error)
+	WithLiveAllocation(port uint16, vni uint32, lamportID uint64, use func()) bool
 	GetSessions() []status.ServerSession
 	SetDERPMapView(tailcfg.DERPMapView)
 	SetStaticAddrPorts(addrPorts views.Slice[netip.AddrPort])
@@ -149,7 +150,8 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 			return
 		}
 	}
-	se, err := e.rs.AllocateEndpoint(req.Message.ClientDisco[0], req.Message.ClientDisco[1])
+	rs := e.rs
+	se, err := rs.AllocateEndpoint(req.Message.ClientDisco[0], req.Message.ClientDisco[1])
 	if err != nil {
 		e.logf("error allocating endpoint: %v", err)
 		return
@@ -162,6 +164,9 @@ func (e *extension) onAllocReq(req magicsock.UDPRelayAllocReq) {
 	go e.respPub.Publish(magicsock.UDPRelayAllocResp{
 		ReqRxFromNodeKey:  req.RxFromNodeKey,
 		ReqRxFromDiscoKey: req.RxFromDiscoKey,
+		WithLiveAllocation: func(port uint16, use func()) bool {
+			return rs.WithLiveAllocation(port, se.VNI, se.LamportID, use)
+		},
 		Message: &disco.AllocateUDPRelayEndpointResponse{
 			Generation: req.Message.Generation,
 			UDPRelayEndpoint: disco.UDPRelayEndpoint{

@@ -35,13 +35,14 @@ import (
 var debugDirectTCPConfig = envknob.RegisterString("TS_DEBUG_DIRECT_TCP_CONFIG")
 
 const (
-	directTCPProtocol    = "tailscale-direct-tcp/2"
-	directTCPServerName  = "direct-tcp.invalid"
-	directTCPTimeout     = 5 * time.Second
-	directTCPKeepAlive   = 30 * time.Second
-	directTCPQueue       = 64
-	directTCPMaxBatch    = 256 << 10
-	receiveDirectTCPName = "ReceiveDirectTCP"
+	directTCPProtocol      = "tailscale-direct-tcp/2"
+	directTCPRelayProtocol = "tailscale-direct-tcp/4"
+	directTCPServerName    = "direct-tcp.invalid"
+	directTCPTimeout       = 5 * time.Second
+	directTCPKeepAlive     = 30 * time.Second
+	directTCPQueue         = 64
+	directTCPMaxBatch      = 256 << 10
+	receiveDirectTCPName   = "ReceiveDirectTCP"
 )
 
 var (
@@ -64,6 +65,7 @@ type directTCPConfig struct {
 type directTCP struct {
 	cfg      directTCPConfig
 	tls      *tls.Config
+	via      *viaExit // immutable after startup
 	run      atomic.Pointer[directTCPRun]
 	rx       atomic.Pointer[directTCPReceiver]
 	txBytes  atomic.Uint64
@@ -104,10 +106,13 @@ type directTCPRun struct {
 func (r *directTCPRun) selectedMode() directTCPMode { return directTCPMode(r.mode.Load()) }
 
 type directTCPSession struct {
-	run    *directTCPRun
-	cancel context.CancelFunc
-	done   chan struct{}
-	tx     chan directTCPBatch
+	run     *directTCPRun
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	tx      chan directTCPBatch
+	viaExit bool         // multiplexed framing negotiated through TLS ALPN
+	viaUDP  *net.UDPConn // set only on the relay
 }
 
 type directTCPBatch struct {
@@ -118,6 +123,7 @@ type directTCPBatch struct {
 type directTCPPacket struct {
 	session *directTCPSession
 	data    []byte
+	relay   *viaExitRelayID // nil for ordinary direct TCP
 }
 
 type directTCPReceiver struct {
@@ -183,7 +189,7 @@ func newDirectTCP(cfg directTCPConfig) (*directTCP, error) {
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{directTCPProtocol},
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			if cs.NegotiatedProtocol != directTCPProtocol || len(cs.PeerCertificates) == 0 || !bytes.Equal(cs.PeerCertificates[0].Raw, peer.Raw) {
+			if (cs.NegotiatedProtocol != directTCPProtocol && cs.NegotiatedProtocol != directTCPRelayProtocol) || len(cs.PeerCertificates) == 0 || !bytes.Equal(cs.PeerCertificates[0].Raw, peer.Raw) {
 				return errors.New("unexpected direct TCP peer certificate or protocol")
 			}
 			return nil
@@ -492,7 +498,11 @@ func (t *directTCP) serve(r *directTCPRun, raw net.Conn, server bool, logf func(
 
 	// The listener must keep accepting authenticated mode commands even if
 	// the old data socket is half-open. Only the dialer waits for data I/O.
-	s := t.startSession(r, raw, secure)
+	s, err := t.startSession(r, raw, secure)
+	if err != nil {
+		logf("magicsock: direct TCP relay socket: %v", err)
+		return false
+	}
 	handedOff = true
 	if !server {
 		if !r.isConfirmed() {
@@ -510,17 +520,42 @@ func (r *directTCPRun) stopSession() {
 	}
 }
 
-func (t *directTCP) startSession(r *directTCPRun, raw net.Conn, secure *tls.Conn) *directTCPSession {
+func (t *directTCP) startSession(r *directTCPRun, raw net.Conn, secure *tls.Conn) (*directTCPSession, error) {
+	viaExit := secure.ConnectionState().NegotiatedProtocol == directTCPRelayProtocol
+	var udp *net.UDPConn
+	if viaExit && t.via != nil && t.via.cfg.Role == viaExitRelay {
+		var err error
+		udp, err = net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(t.via.cfg.LocalPort)})
+		if err != nil {
+			return nil, err
+		}
+	}
 	ctx, cancel := context.WithCancel(r.ctx)
-	s := &directTCPSession{run: r, cancel: cancel, done: make(chan struct{}), tx: make(chan directTCPBatch, directTCPQueue)}
+	s := &directTCPSession{run: r, ctx: ctx, cancel: cancel, done: make(chan struct{}), tx: make(chan directTCPBatch, directTCPQueue), viaExit: viaExit, viaUDP: udp}
 	r.session.Store(s)
 	go t.transfer(ctx, s, raw, secure)
-	return s
+	return s, nil
 }
 
 func (t *directTCP) transfer(ctx context.Context, s *directTCPSession, raw net.Conn, secure *tls.Conn) {
 	defer close(s.done)
-	stopClosing := context.AfterFunc(ctx, func() { raw.Close() })
+	if s.viaUDP != nil {
+		udpDone := make(chan struct{})
+		go func() {
+			defer close(udpDone)
+			t.via.readBridgeUDP(s)
+		}()
+		defer func() {
+			s.viaUDP.Close()
+			<-udpDone
+		}()
+	}
+	stopClosing := context.AfterFunc(ctx, func() {
+		raw.Close()
+		if s.viaUDP != nil {
+			s.viaUDP.Close()
+		}
+	})
 	defer stopClosing()
 	writerDone := make(chan struct{})
 	go func() {
@@ -536,13 +571,17 @@ func (t *directTCP) transfer(ctx context.Context, s *directTCPSession, raw net.C
 	}()
 
 	for ctx.Err() == nil {
-		pkt, err := readDirectTCPFrame(secure)
+		pkt, relay, err := readDirectTCPWireFrame(secure, s.viaExit)
 		if err != nil {
 			return
 		}
+		if relay != nil && t.via != nil && t.via.cfg.Role == viaExitRelay {
+			t.via.writeBridgeUDP(s, *relay, pkt)
+			continue
+		}
 		if rx := t.rx.Load(); rx != nil {
 			select {
-			case rx.packets <- directTCPPacket{session: s, data: pkt}:
+			case rx.packets <- directTCPPacket{session: s, data: pkt, relay: relay}:
 			case <-rx.done:
 			case <-ctx.Done():
 			}
@@ -599,17 +638,53 @@ func writeDirectTCPMode(w io.Writer, mode directTCPMode) error {
 }
 
 func readDirectTCPFrame(r io.Reader) ([]byte, error) {
+	p, _, err := readDirectTCPWireFrame(r, false)
+	return p, err
+}
+
+func readDirectTCPWireFrame(r io.Reader, allowRelay bool) ([]byte, *viaExitRelayID, error) {
 	var header [2]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var relay *viaExitRelayID
+	if allowRelay && header == [2]byte{} {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			return nil, nil, err
+		}
+		relay = new(viaExitRelayID)
+		if _, err := io.ReadFull(r, relay[:]); err != nil {
+			return nil, nil, err
+		}
 	}
 	n := int(binary.BigEndian.Uint16(header[:]))
 	if n < device.MessageTransportSize || n > device.MaxMessageSize {
-		return nil, fmt.Errorf("invalid direct TCP frame length %d", n)
+		return nil, nil, fmt.Errorf("invalid direct TCP frame length %d", n)
 	}
 	p := make([]byte, n)
 	_, err := io.ReadFull(r, p)
-	return p, err
+	return p, relay, err
+}
+
+func (s *directTCPSession) sendViaExitFrame(relay viaExitRelayID, p []byte) error {
+	if !s.viaExit || s.run.session.Load() != s || s.ctx.Err() != nil {
+		return errViaExitUnavailable
+	}
+	if len(p) < device.MessageTransportSize || len(p) > device.MaxMessageSize {
+		return errors.New("invalid TCP relay frame length")
+	}
+	if len(s.tx) == cap(s.tx) {
+		return errDirectTCPQueueFull
+	}
+	data := make([]byte, 4, 4+len(relay)+len(p))
+	binary.BigEndian.PutUint16(data[2:], uint16(len(p)))
+	data = append(data, relay[:]...)
+	select {
+	case s.tx <- directTCPBatch{data: append(data, p...)}:
+		return nil
+	default:
+		return errDirectTCPQueueFull
+	}
 }
 
 func (t *directTCP) write(ctx context.Context, c net.Conn, tx <-chan directTCPBatch) {
@@ -624,8 +699,10 @@ func (t *directTCP) write(ctx context.Context, c net.Conn, tx <-chan directTCPBa
 			if n, err := c.Write(b.data); err != nil || n != len(b.data) {
 				return
 			}
-			t.txBytes.Add(uint64(len(b.data)) - 2*b.frames)
-			t.txFrames.Add(b.frames)
+			if b.frames != 0 { // relay frames have separate counters
+				t.txBytes.Add(uint64(len(b.data)) - 2*b.frames)
+				t.txFrames.Add(b.frames)
+			}
 		}
 	}
 }
@@ -671,7 +748,7 @@ func (r *directTCPRun) send(ep *endpoint, buffs [][]byte, offset int) error {
 	}
 }
 
-func (t *directTCP) openReceiver() conn.ReceiveFunc {
+func (t *directTCP) openReceiver(c *Conn) conn.ReceiveFunc {
 	rx := &directTCPReceiver{done: make(chan struct{}), packets: make(chan directTCPPacket, directTCPQueue)}
 	t.rx.Store(rx)
 	return func(slab []byte, packets []conn.ReceivedPacket) (int, error) {
@@ -684,11 +761,22 @@ func (t *directTCP) openReceiver() conn.ReceiveFunc {
 				if r.ctx.Err() != nil || t.run.Load() != r || r.session.Load() != p.session || t.rx.Load() != rx || len(p.data) > len(slab) {
 					continue
 				}
-				copy(slab, p.data)
-				packets[0] = conn.ReceivedPacket{Size: len(p.data), Endpoint: r.peer}
-				r.peer.noteRecvActivity(epAddr{}, mono.Now())
-				t.rxBytes.Add(uint64(len(p.data)))
-				t.rxFrames.Add(1)
+				ep, data := r.peer, p.data
+				if p.relay != nil {
+					ep, data = c.receiveViaExitTCP(p.session, *p.relay, p.data)
+					if ep == nil {
+						continue
+					}
+				} else {
+					if c.viaExitRejectIngress(ep, epAddr{}, data) {
+						continue
+					}
+					t.rxBytes.Add(uint64(len(data)))
+					t.rxFrames.Add(1)
+				}
+				copy(slab, data)
+				packets[0] = conn.ReceivedPacket{Size: len(data), Endpoint: ep}
+				ep.noteRecvActivity(epAddr{}, mono.Now())
 				return 1, nil
 			}
 		}

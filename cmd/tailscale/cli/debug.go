@@ -237,8 +237,14 @@ func debugCmd() *ffcli.Command {
 			{
 				Name:       "direct-tcp",
 				ShortUsage: "tailscale debug direct-tcp on|off|status",
-				Exec:       debugDirectTCP,
+				Exec:       debugTransport("direct-tcp"),
 				ShortHelp:  "Switch the configured experimental direct TCP peer (Linux)",
+			},
+			{
+				Name:       "tailnet-via-exit",
+				ShortUsage: "tailscale debug tailnet-via-exit on|off|status",
+				Exec:       debugTransport("tailnet-via-exit"),
+				ShortHelp:  "Pin one configured peer pair to the experimental exit relay (Linux)",
 			},
 			{
 				Name:       "force-netmap-update",
@@ -769,23 +775,25 @@ func forcePreferDERP(ctx context.Context, args []string) error {
 	return nil
 }
 
-func debugDirectTCP(ctx context.Context, args []string) error {
-	if len(args) != 1 {
-		return errors.New("expected one of: on, off, status")
-	}
-	switch args[0] {
-	case "on", "off":
-		return localClient.DebugAction(ctx, "direct-tcp-"+args[0])
-	case "status":
-		status, err := localClient.DebugResultJSON(ctx, "direct-tcp-status")
-		if err != nil {
-			return err
+func debugTransport(name string) func(context.Context, []string) error {
+	return func(ctx context.Context, args []string) error {
+		if len(args) != 1 {
+			return errors.New("expected one of: on, off, status")
 		}
-		enc := json.NewEncoder(Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(status)
-	default:
-		return errors.New("expected one of: on, off, status")
+		switch args[0] {
+		case "on", "off":
+			return localClient.DebugAction(ctx, name+"-"+args[0])
+		case "status":
+			status, err := localClient.DebugResultJSON(ctx, name+"-status")
+			if err != nil {
+				return err
+			}
+			enc := json.NewEncoder(Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(status)
+		default:
+			return errors.New("expected one of: on, off, status")
+		}
 	}
 }
 

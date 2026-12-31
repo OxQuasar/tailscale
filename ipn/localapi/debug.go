@@ -231,6 +231,14 @@ func (h *Handler) serveDebug(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			return
 		}
+	case "tailnet-via-exit-on", "tailnet-via-exit-off":
+		err = h.b.MagicConn().DebugSetViaExit(action == "tailnet-via-exit-on")
+	case "tailnet-via-exit-status":
+		w.Header().Set("Content-Type", "application/json")
+		err = json.NewEncoder(w).Encode(h.b.MagicConn().DebugViaExitStatus())
+		if err == nil {
+			return
+		}
 	case "peer-relay-servers":
 		servers := h.b.DebugPeerRelayServers().Slice()
 		slices.SortFunc(servers, func(a, b netip.Addr) int {

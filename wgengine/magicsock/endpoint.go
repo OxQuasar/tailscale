@@ -67,6 +67,7 @@ type endpoint struct {
 	// These fields are initialized once and never modified.
 	c            *Conn
 	nodeID       tailcfg.NodeID
+	stableID     tailcfg.StableNodeID
 	publicKey    key.NodePublic // peer public key (for WireGuard + DERP)
 	publicKeyHex string         // cached output of publicKey.UntypedHexString
 	fakeWGAddr   netip.AddrPort // the UDP address we tell wireguard-go we're using
@@ -114,6 +115,9 @@ type endpoint struct {
 func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	if de.c.viaExitPin(de) != nil {
+		return // the stock path is separate from the pinned circuit
+	}
 	now := mono.Now()
 	curBestAddrTrusted := now.Before(de.trustBestAddrUntil)
 	sameRelayServer := de.bestAddr.vni.IsSet() && maybeBest.relayServerDisco.Compare(de.bestAddr.relayServerDisco) == 0
@@ -978,6 +982,9 @@ func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {
 	if !de.relayCapable {
 		return false
 	}
+	if de.c.viaExitPin(de) != nil {
+		return false // the circuit has its own refresh schedule
+	}
 	if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
 		return false
 	}
@@ -1118,6 +1125,12 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 
 	now := mono.Now()
+	de.c.noteViaExitWGSend(de, buffs, offset)
+	if pin := de.c.viaExitPin(de); pin != nil {
+		de.lastSendAny = now
+		de.mu.Unlock()
+		return de.c.sendViaExit(pin, de, flow, buffs, offset)
+	}
 	tcp := de.c.directTCPRunForPeer(de)
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
 

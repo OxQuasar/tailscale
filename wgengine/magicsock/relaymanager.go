@@ -94,6 +94,8 @@ type relayHandshakeWork struct {
 	server candidatePeerRelay
 
 	handshakeGen uint32
+	viaExitReady func(netip.AddrPort) // non-nil for the experimental pinned circuit
+	viaExitPath  *viaExitAllocation   // immutable bind candidate used for each pilot packet
 
 	// handshakeServerEndpoint() always writes to doneCh (len 1) when it
 	// returns. It may end up writing the same event afterward to
@@ -105,6 +107,19 @@ type relayHandshakeWork struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+func (r *relayHandshakeWork) expectsTCP() bool {
+	return r.viaExitPath != nil && r.viaExitPath.boundSession != nil
+}
+
+func (r *relayHandshakeWork) sendDisco(dst epAddr, dstDisco key.DiscoPublic, m disco.Message) {
+	c := r.wlb.ep.c
+	if r.viaExitPath != nil {
+		c.sendViaExitDisco(r.wlb.viaExitRun, r.viaExitPath, dst, dstDisco, m)
+	} else {
+		c.sendDiscoMessage(dst, key.NodePublic{}, dstDisco, m, discoVerboseLog)
+	}
 }
 
 func (r *relayHandshakeWork) dlogf(format string, args ...any) {
@@ -132,9 +147,10 @@ func (r *relayHandshakeWork) dlogf(format string, args ...any) {
 // [disco.CallMeMaybeVia] reception. This structure is immutable once
 // initialized.
 type newRelayServerEndpointEvent struct {
-	wlb    endpointWithLastBest
-	se     udprelay.ServerEndpoint
-	server candidatePeerRelay // zero value if learned via [disco.CallMeMaybeVia]
+	wlb               endpointWithLastBest
+	se                udprelay.ServerEndpoint
+	server            candidatePeerRelay // zero value if learned via [disco.CallMeMaybeVia]
+	viaExitInvitation bool               // incoming invitation, never a stock allocation
 }
 
 // relayEndpointAllocWorkDoneEvent indicates relay server endpoint allocation
@@ -203,9 +219,7 @@ func (r *relayManager) runLoop() {
 	for {
 		select {
 		case startDiscovery := <-r.startDiscoveryCh:
-			if !r.hasActiveWorkForEndpointRunLoop(startDiscovery.ep) {
-				r.allocateAllServersRunLoop(startDiscovery)
-			}
+			r.startDiscoveryRunLoop(startDiscovery)
 			if !r.hasActiveWorkRunLoop() {
 				return
 			}
@@ -324,6 +338,7 @@ type relayDiscoMsgEvent struct {
 	from               netip.AddrPort
 	vni                uint32
 	at                 time.Time
+	viaTCP             bool // disco arrived in an identity-checked pilot TCP frame
 }
 
 // relayEndpointAllocWork serves to track in-progress relay endpoint allocation
@@ -464,7 +479,8 @@ func (r *relayManager) handleCallMeMaybeVia(ep *endpoint, lastBest addrQuality, 
 			lastBest:          lastBest,
 			lastBestIsTrusted: lastBestIsTrusted,
 		},
-		se: se,
+		se:                se,
+		viaExitInvitation: dm.ViaExit,
 	})
 }
 
@@ -474,6 +490,10 @@ func (r *relayManager) handleCallMeMaybeVia(ep *endpoint, lastBest addrQuality, 
 // [*disco.AllocateUDPRelayEndpointResponse] then relayServerNodeKey must be
 // nonzero.
 func (r *relayManager) handleRxDiscoMsg(conn *Conn, dm disco.Message, relayServerNodeKey key.NodePublic, discoKey key.DiscoPublic, src epAddr) {
+	r.handleRxDiscoMsgOn(conn, dm, relayServerNodeKey, discoKey, src, false)
+}
+
+func (r *relayManager) handleRxDiscoMsgOn(conn *Conn, dm disco.Message, relayServerNodeKey key.NodePublic, discoKey key.DiscoPublic, src epAddr, viaTCP bool) {
 	relayManagerInputEvent(r, nil, &r.rxDiscoMsgCh, relayDiscoMsgEvent{
 		conn:               conn,
 		msg:                dm,
@@ -482,6 +502,7 @@ func (r *relayManager) handleRxDiscoMsg(conn *Conn, dm disco.Message, relayServe
 		from:               src.ap,
 		vni:                src.vni.Get(),
 		at:                 time.Now(),
+		viaTCP:             viaTCP,
 	})
 }
 
@@ -539,6 +560,7 @@ type endpointWithLastBest struct {
 	ep                *endpoint
 	lastBest          addrQuality
 	lastBestIsTrusted bool
+	viaExitRun        *viaExitRun // explicitly requested by this run, nil for stock discovery
 }
 
 // startUDPRelayPathDiscoveryFor starts UDP relay path discovery for ep on all
@@ -551,17 +573,42 @@ func (r *relayManager) startUDPRelayPathDiscoveryFor(ep *endpoint, lastBest addr
 	})
 }
 
+func (r *relayManager) startViaExitRelayDiscovery(pin *viaExitRun) {
+	// Like stock discovery, the caller is independent of the relay run loop.
+	// Complete the handoff even if that caller is about to shut down.
+	relayManagerInputEvent(r, nil, &r.startDiscoveryCh, endpointWithLastBest{ep: pin.peer, viaExitRun: pin})
+}
+
 // stopWork stops all outstanding allocation & handshaking work for 'ep'.
 func (r *relayManager) stopWork(ep *endpoint) {
 	relayManagerInputEvent(r, nil, &r.cancelWorkCh, ep)
 }
 
+func (r *relayManager) startDiscoveryRunLoop(wlb endpointWithLastBest) {
+	if c := wlb.ep.c; c != nil && c.viaExit != nil {
+		if c.viaExitPin(wlb.ep) != wlb.viaExitRun {
+			return // a request queued before a mode change must not cancel new work
+		}
+		r.cancelWorkRunLoop(wlb.ep, func(other endpointWithLastBest) bool { return other.viaExitRun != wlb.viaExitRun })
+	}
+	if !r.hasActiveWorkForEndpointRunLoop(wlb.ep) {
+		r.allocateAllServersRunLoop(wlb)
+	}
+}
+
 // stopWorkRunLoop cancels & clears outstanding allocation and handshaking
 // work for 'ep'.
 func (r *relayManager) stopWorkRunLoop(ep *endpoint) {
+	r.cancelWorkRunLoop(ep, func(endpointWithLastBest) bool { return true })
+}
+
+func (r *relayManager) cancelWorkRunLoop(ep *endpoint, cancel func(endpointWithLastBest) bool) {
 	byDiscoKeys, ok := r.allocWorkByCandidatePeerRelayByEndpoint[ep]
 	if ok {
 		for _, work := range byDiscoKeys {
+			if !cancel(work.wlb) {
+				continue
+			}
 			work.cancel()
 			done := <-work.doneCh
 			r.handleAllocWorkDoneRunLoop(done)
@@ -570,6 +617,9 @@ func (r *relayManager) stopWorkRunLoop(ep *endpoint) {
 	byServerDisco, ok := r.handshakeWorkByServerDiscoByEndpoint[ep]
 	if ok {
 		for _, handshakeWork := range byServerDisco {
+			if !cancel(handshakeWork.wlb) {
+				continue
+			}
 			handshakeWork.cancel()
 			done := <-handshakeWork.doneCh
 			r.handleHandshakeWorkDoneRunLoop(done)
@@ -617,7 +667,7 @@ func (r *relayManager) handleRxDiscoMsgRunLoop(event relayDiscoMsgEvent) {
 			// No outstanding work tied to this challenge, discard.
 			return
 		}
-		if msg.Generation != work.handshakeGen || msg.VNI != work.se.VNI {
+		if msg.Generation != work.handshakeGen || msg.VNI != work.se.VNI || event.viaTCP != work.expectsTCP() {
 			// Reject stale or mismatched challenges before recording the handshake path.
 			return
 		}
@@ -641,21 +691,22 @@ func (r *relayManager) handleRxDiscoMsgRunLoop(event relayDiscoMsgEvent) {
 		r.handshakeWorkAwaitingPong[work] = apv
 		r.addrPortVNIToHandshakeWork[apv] = work
 	case *disco.Ping:
-		// Always TX a pong. We might not have any associated work if ping
-		// reception raced with our call to [endpoint.udpRelayEndpointReady()], so
-		// err on the side of enabling the remote side to use this path.
-		//
-		// Conn.handlePingLocked() makes efforts to suppress duplicate pongs
-		// where the same ping can be received both via raw socket and UDP
-		// socket on Linux. We make no such efforts here as the raw socket BPF
-		// program does not support Geneve-encapsulated disco, and is also
-		// disabled by default.
+		// Stock pongs still need no associated work; a peer's probe may
+		// arrive after our own handshake has completed. Pilot pongs additionally
+		// attest to local opt-in and the expected allocation and peer.
 		vni := packet.VirtualNetworkID{}
 		vni.Set(event.vni)
-		go event.conn.sendDiscoMessage(epAddr{ap: event.from, vni: vni}, key.NodePublic{}, event.disco, &disco.Pong{
-			TxID: msg.TxID,
-			Src:  event.from,
-		}, discoVerboseLog)
+		src := epAddr{ap: event.from, vni: vni}
+		pong := &disco.Pong{TxID: msg.TxID, Src: event.from, ViaExit: msg.ViaExit}
+		if msg.ViaExit {
+			pin, a := event.conn.viaExitProbePath(src, event.disco, event.viaTCP)
+			if a == nil {
+				return
+			}
+			go event.conn.sendViaExitDisco(pin, a, src, event.disco, pong)
+		} else {
+			go event.conn.sendDiscoMessage(src, key.NodePublic{}, event.disco, pong, discoVerboseLog)
+		}
 
 		work, ok = r.addrPortVNIToHandshakeWork[apv]
 		if !ok {
@@ -736,6 +787,10 @@ func (r *relayManager) handleHandshakeWorkDoneRunLoop(done relayEndpointHandshak
 		// The handshake or ping/pong probing timed out.
 		return
 	}
+	if ready := done.work.viaExitReady; ready != nil {
+		ready(done.pongReceivedFrom)
+		return
+	}
 	// This relay endpoint is functional.
 	vni := packet.VirtualNetworkID{}
 	vni.Set(done.work.se.VNI)
@@ -764,6 +819,12 @@ func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelay
 		return
 	}
 
+	ep := newServerEndpoint.wlb.ep
+	pin, allowed := ep.c.viaExitConsiderRelay(&newServerEndpoint)
+	if !allowed {
+		return
+	}
+
 	// Check for duplicate work by server disco + VNI.
 	sdv := serverDiscoVNI{newServerEndpoint.se.ServerDisco, newServerEndpoint.se.VNI}
 	existingWork, ok := r.handshakeWorkByServerDiscoVNI[sdv]
@@ -771,7 +832,7 @@ func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelay
 		// There's in-progress handshake work for the server disco + VNI, which
 		// uniquely identify a [udprelay.ServerEndpoint]. Compare Lamport
 		// IDs to determine which is newer.
-		if existingWork.se.LamportID >= newServerEndpoint.se.LamportID {
+		if existingWork.se.LamportID >= newServerEndpoint.se.LamportID && (pin == nil || existingWork.wlb.viaExitRun == pin) {
 			// The existing work is a duplicate or newer. Return early.
 			return
 		}
@@ -787,7 +848,7 @@ func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelay
 	if ok {
 		existingWork, ok := byServerDisco[newServerEndpoint.se.ServerDisco]
 		if ok {
-			if newServerEndpoint.se.LamportID <= existingWork.se.LamportID {
+			if newServerEndpoint.se.LamportID <= existingWork.se.LamportID && (pin == nil || existingWork.wlb.viaExitRun == pin) {
 				// The "new" server endpoint is outdated or duplicate in
 				// consideration against existing handshake work. Return early.
 				return
@@ -803,16 +864,15 @@ func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelay
 	// [udprelay.ServerEndpoint] from a server event order perspective
 	// (LamportID).
 
-	if newServerEndpoint.server.isValid() {
-		// Send a [disco.CallMeMaybeVia] to the remote peer if we allocated this
-		// endpoint, regardless of if we start a handshake below.
-		go r.sendCallMeMaybeVia(newServerEndpoint.wlb.ep, newServerEndpoint.se)
+	if newServerEndpoint.server.isValid() && pin == nil {
+		// Preserve stock invitations even when bestAddr doesn't need a bind.
+		go r.sendCallMeMaybeVia(newServerEndpoint.wlb.ep, newServerEndpoint.se, false)
 	}
 
 	lastBestMatchingServerVNI := newServerEndpoint.wlb.lastBest.vni.IsSet() &&
 		newServerEndpoint.se.ServerDisco.Compare(newServerEndpoint.wlb.lastBest.relayServerDisco) == 0 &&
 		newServerEndpoint.se.VNI == newServerEndpoint.wlb.lastBest.vni.Get()
-	if lastBestMatchingServerVNI && newServerEndpoint.wlb.lastBestIsTrusted {
+	if pin == nil && lastBestMatchingServerVNI && newServerEndpoint.wlb.lastBestIsTrusted {
 		// This relay server endpoint is the same as [endpoint]'s bestAddr at
 		// the time UDP relay path discovery was started, and it was also a
 		// trusted path (see endpoint.trustBestAddrUntil), so return early.
@@ -836,8 +896,23 @@ func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelay
 	//       and/or stop one that is running.
 
 	// We're ready to start a new handshake.
+	var viaExitReady func(netip.AddrPort)
+	var viaExitPath *viaExitAllocation
+	if pin != nil {
+		viaExitReady = ep.c.beginViaExitRelayBind(pin, newServerEndpoint.se)
+		if viaExitReady == nil {
+			return
+		}
+		viaExitPath = pin.pending.Load() // this run loop is the only endpoint-side writer
+		newServerEndpoint.wlb.viaExitRun = pin
+		if newServerEndpoint.server.isValid() {
+			go r.sendCallMeMaybeVia(ep, newServerEndpoint.se, true)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	work := &relayHandshakeWork{
+		viaExitReady: viaExitReady,
+		viaExitPath:  viaExitPath,
 		wlb:          newServerEndpoint.wlb,
 		se:           newServerEndpoint.se,
 		server:       newServerEndpoint.server,
@@ -869,7 +944,7 @@ func (r *relayManager) handleNewServerEndpointRunLoop(newServerEndpoint newRelay
 // called as part of a goroutine independent from runLoop(), for 2 reasons:
 //  1. it acquires ep.mu (refer to [relayManager] docs for reasoning)
 //  2. it makes a networking syscall, which can introduce unwanted backpressure
-func (r *relayManager) sendCallMeMaybeVia(ep *endpoint, se udprelay.ServerEndpoint) {
+func (r *relayManager) sendCallMeMaybeVia(ep *endpoint, se udprelay.ServerEndpoint, viaExit bool) {
 	ep.mu.Lock()
 	derpAddr := ep.derpAddr
 	ep.mu.Unlock()
@@ -878,6 +953,7 @@ func (r *relayManager) sendCallMeMaybeVia(ep *endpoint, se udprelay.ServerEndpoi
 		return
 	}
 	callMeMaybeVia := &disco.CallMeMaybeVia{
+		ViaExit: viaExit,
 		UDPRelayEndpoint: disco.UDPRelayEndpoint{
 			ServerDisco:         se.ServerDisco,
 			ClientDisco:         se.ClientDisco,
@@ -926,7 +1002,7 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 	for _, addrPort := range work.se.AddrPorts {
 		if addrPort.IsValid() {
 			sentBindAny = true
-			go ep.c.sendDiscoMessage(epAddr{ap: addrPort, vni: vni}, key.NodePublic{}, work.se.ServerDisco, bind, discoVerboseLog)
+			go work.sendDisco(epAddr{ap: addrPort, vni: vni}, work.se.ServerDisco, bind)
 		}
 	}
 	if !sentBindAny {
@@ -936,7 +1012,11 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 	// Limit goroutine lifetime to a reasonable duration. This is intentionally
 	// detached and independent of 'BindLifetime' to prevent relay server
 	// (mis)configuration from negatively impacting client resource usage.
-	const maxHandshakeLifetime = time.Second * 30
+	maxHandshakeLifetime := 30 * time.Second
+	if work.viaExitReady != nil {
+		// A stale bind must not hold up the next TCP session for 30 seconds.
+		maxHandshakeLifetime = 3 * viaExitProbeRetry
+	}
 	timer := time.NewTimer(min(work.se.BindLifetime.Duration, maxHandshakeLifetime))
 	defer timer.Stop()
 
@@ -958,14 +1038,15 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 		ping := &disco.Ping{
 			TxID:    txid,
 			NodeKey: ep.c.publicKeyAtomic.Load(),
+			ViaExit: work.viaExitReady != nil,
 		}
 		go func() {
 			if withAnswer != nil {
 				answer := &disco.BindUDPRelayEndpointAnswer{BindUDPRelayEndpointCommon: common}
 				answer.Challenge = *withAnswer
-				ep.c.sendDiscoMessage(epAddr{ap: to, vni: vni}, key.NodePublic{}, work.se.ServerDisco, answer, discoVerboseLog)
+				work.sendDisco(epAddr{ap: to, vni: vni}, work.se.ServerDisco, answer)
 			}
-			ep.c.sendDiscoMessage(epAddr{ap: to, vni: vni}, key.NodePublic{}, epDisco.key(), ping, discoVerboseLog)
+			work.sendDisco(epAddr{ap: to, vni: vni}, epDisco.key(), ping)
 		}()
 	}
 
@@ -1000,7 +1081,7 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 				txPing(msgEvent.from, &msg.Challenge)
 				handshakeState = disco.BindUDPRelayHandshakeStateAnswerSent
 			case *disco.Ping:
-				if handshakeState < disco.BindUDPRelayHandshakeStateAnswerSent {
+				if msg.ViaExit != (work.viaExitReady != nil) || msgEvent.viaTCP != work.expectsTCP() || msgEvent.disco != epDisco.key() || handshakeState < disco.BindUDPRelayHandshakeStateAnswerSent {
 					continue
 				}
 				work.dlogf("[v1] magicsock: relayManager: got relayed ping from %v", msgEvent.from)
@@ -1016,6 +1097,9 @@ func (r *relayManager) handshakeServerEndpoint(work *relayHandshakeWork) {
 				// in handleRxDiscoMsgRunLoop().
 				txPing(msgEvent.from, nil)
 			case *disco.Pong:
+				if msg.ViaExit != (work.viaExitReady != nil) || msgEvent.viaTCP != work.expectsTCP() || msgEvent.disco != epDisco.key() {
+					continue
+				}
 				at, ok := sentPingAt[msg.TxID]
 				if !ok {
 					continue
@@ -1120,6 +1204,9 @@ func (r *relayManager) allocateAllServersRunLoop(wlb endpointWithLastBest) {
 	}
 	discoKeys := key.NewSortedPairOfDiscoPublic(wlb.ep.c.discoAtomic.Public(), remoteDisco.key())
 	for _, v := range r.serversByNodeKey {
+		if !wlb.ep.c.viaExitPeerRelayCandidate(wlb, v.nodeKey) {
+			continue
+		}
 		byDiscoKeys, ok := r.allocWorkByDiscoKeysByServerNodeKey[v.nodeKey]
 		if !ok {
 			byDiscoKeys = make(map[key.SortedPairOfDiscoPublic]*relayEndpointAllocWork)

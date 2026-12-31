@@ -11,6 +11,7 @@ import (
 )
 
 func init() {
+	udpPortUnreachable = func(err error) bool { return errors.Is(err, unix.ECONNREFUSED) }
 	shouldDisableUDPGSO = func(err error) bool {
 		if serr, ok := errors.AsType[*os.SyscallError](err); ok {
 			// EIO is returned by udp_send_skb() if the device driver does not

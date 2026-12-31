@@ -41,6 +41,14 @@ func TreatAsLostUDP(err error) bool {
 	return false
 }
 
+var udpPortUnreachable func(error) bool // installed on Linux
+
+// UDPPortUnreachable reports whether a UDP I/O error indicates that a
+// datagram could not reach a listening port. The socket can still be used.
+func UDPPortUnreachable(err error) bool {
+	return udpPortUnreachable != nil && udpPortUnreachable(err)
+}
+
 var packetWasTruncated func(error) bool // non-nil on Windows at least
 
 // PacketWasTruncated reports whether err indicates truncation but the RecvFrom

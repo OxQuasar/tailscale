@@ -6685,6 +6685,10 @@ func (b *LocalBackend) authReconfig() {
 //
 // b.mu must be held.
 func (b *LocalBackend) authReconfigLocked() {
+	prefs := b.pm.CurrentPrefs()
+	if c, ok := b.sys.MagicSock.GetOK(); ok {
+		c.SetViaExitSelected(prefs.ExitNodeID())
+	}
 	if b.shutdownCalled {
 		b.logf("[v1] authReconfig: skipping because in shutdown")
 		return
@@ -6705,7 +6709,6 @@ func (b *LocalBackend) authReconfigLocked() {
 		return
 	}
 
-	prefs := b.pm.CurrentPrefs()
 	hasPAC := b.interfaceState.HasPAC()
 	disableSubnetsIfPAC := cn.SelfHasCap(nodecap.DisableSubnetsIfPAC)
 	dohURL, dohURLOK := cn.exitNodeCanProxyDNS(prefs.ExitNodeID())
